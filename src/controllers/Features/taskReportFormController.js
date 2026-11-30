@@ -52,7 +52,7 @@ const remove = handle("remove", async (req, res) =>
 
 // ── Admin: assignments (phase 2) ──
 const listAssignments = handle("listAssignments", async (req, res) =>
-  res.json({ data: await assignmentSvc.list(req.user), scopes: assignmentSvc.SCOPES })
+  res.json({ data: await assignmentSvc.list(req.user), scopes: await assignmentSvc.scopesFor(req.user.companyId) })
 );
 const setAssignment = handle("setAssignment", async (req, res) =>
   res.json({ message: "Form assigned.", data: await assignmentSvc.set(req.user, req.body) })

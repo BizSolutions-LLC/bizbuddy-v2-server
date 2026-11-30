@@ -1,13 +1,21 @@
 // src/controllers/Features/shiftController.js
 
 const { prisma } = require("@config/connection");
+const patientSvc = require("@services/Features/patientService"); // BB-154
+
+// BB-154: patient shown with each shift (null = not billed to a patient).
+const PATIENT_SELECT = { select: { id: true, patientNumber: true, label: true, status: true } };
+const patientError = (res, error) =>
+  error instanceof patientSvc.PatientError
+    ? res.status(error.status).json({ message: error.message, code: error.code })
+    : null;
 
 /**
  * Create a new shift template
  */
 const createShift = async (req, res) => {
   try {
-    const { shiftName, startTime, endTime, differentialMultiplier, timeZone } = req.body;
+    const { shiftName, startTime, endTime, differentialMultiplier, timeZone, patientId } = req.body;
     const { companyId } = req.user;
 
     // Validation
@@ -61,6 +69,9 @@ const createShift = async (req, res) => {
     const endMinutes = end.getUTCHours() * 60 + end.getUTCMinutes();
     const crossesMidnight = startMinutes > endMinutes;
 
+    // BB-154: optional patient (billing on, same company, active)
+    const resolvedPatientId = await patientSvc.resolveShiftPatient(companyId, patientId);
+
     const shift = await prisma.shift.create({
       data: {
         companyId,
@@ -70,7 +81,9 @@ const createShift = async (req, res) => {
         crossesMidnight,
         differentialMultiplier: differentialMultiplier || 1.0,
         timeZone: shiftTimeZone,
+        ...(resolvedPatientId !== undefined && { patientId: resolvedPatientId }),
       },
+      include: { patient: PATIENT_SELECT },
     });
 
     return res.status(201).json({
@@ -78,6 +91,7 @@ const createShift = async (req, res) => {
       data: shift,
     });
   } catch (error) {
+    if (patientError(res, error)) return;
     console.error("Error creating shift:", error);
     return res.status(500).json({ message: "Internal server error" });
   }
@@ -93,6 +107,7 @@ const getShifts = async (req, res) => {
     const shifts = await prisma.shift.findMany({
       where: { companyId },
       orderBy: { shiftName: 'asc' },
+      include: { patient: PATIENT_SELECT }, // BB-154
     });
 
     return res.status(200).json({
@@ -125,6 +140,7 @@ const updateShift = async (req, res) => {
       autoBreakCoffeeMinutes,
       autoBreakCoffeeCount,
       autoBreakCoffeeDeductible,
+      patientId, // BB-154
     } = req.body;
     const { companyId } = req.user;
 
@@ -178,6 +194,10 @@ const updateShift = async (req, res) => {
     if (autoBreakCoffeeDeductible !== undefined) {
       updateData.autoBreakCoffeeDeductible = Boolean(autoBreakCoffeeDeductible);
     }
+
+    // BB-154: patient (undefined = unchanged, null = cleared)
+    const resolvedPatientId = await patientSvc.resolveShiftPatient(companyId, patientId, existingShift.patientId);
+    if (resolvedPatientId !== undefined) updateData.patientId = resolvedPatientId;
     
     // Handle time updates if provided
     if (startTime && endTime) {
@@ -223,6 +243,7 @@ const updateShift = async (req, res) => {
     const shift = await prisma.shift.update({
       where: { id },
       data: updateData,
+      include: { patient: PATIENT_SELECT },
     });
 
     return res.status(200).json({
@@ -230,6 +251,7 @@ const updateShift = async (req, res) => {
       data: shift,
     });
   } catch (error) {
+    if (patientError(res, error)) return;
     console.error("Error updating shift:", error);
     return res.status(500).json({ message: "Internal server error" });
   }

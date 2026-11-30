@@ -1,6 +1,6 @@
 {
   "name": "server",
-  "version": "2.11.28",
+  "version": "2.11.29",
   "main": "src/server.js",
   "type": "commonjs",
   "scripts": {

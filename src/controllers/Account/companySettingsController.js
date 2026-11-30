@@ -51,6 +51,7 @@ const SETTINGS_SELECT = {
   punchDeviceProofEnabled:       true, // BB-134
   breadcrumbsEnabled:            true, // BB-128 part 2
   breadcrumbIntervalMinutes:     true, // BB-128 part 2
+  patientBillingEnabled:         true, // BB-154
   ...COMPANY_CREDIT_SELECT,
 };
 const CUTOFF_FIELDS = ["seedStartDate", "durationDays", "paymentOffsetDays"];
@@ -155,6 +156,7 @@ exports.getSettings = async (req, res) => {
         punchDeviceProofEnabled:      true, // BB-134
         breadcrumbsEnabled:           true, // BB-128 part 2
         breadcrumbIntervalMinutes:    true, // BB-128 part 2
+        patientBillingEnabled:        true, // BB-154
         ...COMPANY_CREDIT_SELECT,
       },
     });
@@ -249,6 +251,7 @@ exports.updateSettings = async (req, res) => {
       punchDeviceProofEnabled,
       breadcrumbsEnabled,
       breadcrumbIntervalMinutes,
+      patientBillingEnabled, // BB-154
     } = req.body;
 
     const VALID_OT_BASES = ["daily", "weekly", "cutoff"];
@@ -409,6 +412,8 @@ exports.updateSettings = async (req, res) => {
         // ── BB-128 part 2 GPS breadcrumbs ────────────────────────────────────
         ...(breadcrumbsEnabled !== undefined && { breadcrumbsEnabled: Boolean(breadcrumbsEnabled) }),
         ...(breadcrumbIntervalMinutes !== undefined && { breadcrumbIntervalMinutes }),
+        // ── BB-154 patient billing (turning it off hides patients; nothing is deleted) ──
+        ...(patientBillingEnabled !== undefined && { patientBillingEnabled: Boolean(patientBillingEnabled) }),
         // ── BB-098 leave credits ─────────────────────────────────────────────
         ...leaveCredits.data,
         // ─────────────────────────────────────────────────────────────────────
