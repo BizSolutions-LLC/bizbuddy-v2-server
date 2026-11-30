@@ -56,6 +56,8 @@ const punchLogReportRoutes = require("@routes/Reports/punchLogReportRoutes"); //
 const setupGuideRoutes = require("@routes/Company/setupGuideRoutes");
 const dailyTaskReportRoutes = require("@routes/Features/dailyTaskReportRoutes"); // BB-129
 const taskReportFormRoutes = require("@routes/Features/taskReportFormRoutes"); // BB-129 phase 1
+const patientRoutes = require("@routes/Features/patientRoutes"); // BB-154
+const patientHoursReportRoutes = require("@routes/Reports/patientHoursReportRoutes"); // BB-154
 const employeeMapRoutes = require("@routes/Features/employeeMapRoutes"); // BB-128
 const punchFacePhotoRoutes = require("@routes/Features/punchFacePhotoRoutes"); // BB-141
 const employeeLoginRoutes = require("@routes/Security/employeeLoginRoutes"); // BB-137
@@ -74,6 +76,7 @@ router.use("/employee", employeeRoutes);
 router.use("/timelogs", timeLogsRoutes);
 router.use("/task-reports", dailyTaskReportRoutes); // BB-129
 router.use("/task-report-forms", taskReportFormRoutes); // BB-129 phase 1
+router.use("/patients", patientRoutes); // BB-154 patient billing
 router.use("/presence", userPresenceRoutes);
 router.use("/leaves", leavesRoutes);
 router.use("/location", locationRoutes);
@@ -118,6 +121,7 @@ router.use("/reports", employeeReportRoutes); // BB-119
 router.use("/reports", departmentReportRoutes); // BB-119
 router.use("/reports", contestReportRoutes); // BB-119
 router.use("/reports", punchLogReportRoutes); // BB-119
+router.use("/reports", patientHoursReportRoutes); // BB-154
 
 router.use("/analytics", analyticsRoutes);
 router.use("/system-admin", systemAdminRoutes);

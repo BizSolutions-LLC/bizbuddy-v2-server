@@ -787,6 +787,11 @@ model Company {
   breadcrumbIntervalMinutes Int     @default(5)
   locationBreadcrumbs       LocationBreadcrumb[]
 
+  // BB-154: patient billing (some companies only) — off by default. On: Patients
+  // registry + an optional patient on each shift template.
+  patientBillingEnabled     Boolean @default(false)
+  patients                  Patient[]
+
 }
 
 model CompanyCutoffSettings {
@@ -1028,6 +1033,34 @@ model Shift {
   company                Company            @relation(fields: [companyId], references: [id])
   ShiftSchedule          ShiftSchedule[]
   UserShift              UserShift[]
+
+  // BB-154: the patient this shift template is billed to (several templates may share one).
+  patientId              String?
+  patient                Patient?           @relation(fields: [patientId], references: [id], onDelete: SetNull)
+
+  @@index([patientId])
+}
+
+// BB-154: patient registry (billing). Patient Number is unique per company;
+// label = initials-style name only ("Carlo C."), never full names or medical
+// details. status "active" | "inactive" (inactive keeps its history, can't be
+// put on a shift).
+model Patient {
+  id            String   @id @default(cuid())
+  companyId     String
+  patientNumber String
+  label         String
+  status        String   @default("active")
+  createdById   String?
+  updatedById   String?
+  createdAt     DateTime @default(now()) @db.Timestamptz(6)
+  updatedAt     DateTime @default(now()) @updatedAt @db.Timestamptz(6)
+
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  shifts  Shift[]
+
+  @@unique([companyId, patientNumber])
+  @@index([companyId, status])
 }
 
 

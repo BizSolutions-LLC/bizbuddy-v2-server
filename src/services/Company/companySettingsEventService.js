@@ -53,6 +53,7 @@ const FIELD_LABELS = {
   taskReportFaceCaptureClockIn: "Face capture at clock-in",
   punchDeviceProofEnabled:      "Punch device proof",
   breadcrumbsEnabled:           "GPS breadcrumbs",
+  patientBillingEnabled:        "Patient billing",
   breadcrumbIntervalMinutes:    "Breadcrumb interval (min)",
   // leave credits (settings page or leave credit setup)
   leaveGrantEnabled:            "Leave grants",
