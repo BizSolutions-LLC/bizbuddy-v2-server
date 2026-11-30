@@ -10,6 +10,8 @@ const svc = require("@services/Features/taskReportFormService");
 const assignmentSvc = require("@services/Features/taskReportFormAssignmentService");
 const responseSvc = require("@services/Features/taskReportFormResponseService");
 const { generateTaskReportFormPDF } = require("@utils/generateTaskReportFormPDF");
+const exportSvc = require("@services/Features/taskReportFormExportService");
+const { generateTaskReportResponsesXlsx } = require("@utils/generateTaskReportResponsesXlsx");
 
 const KNOWN_ERRORS = [svc.TaskReportFormError, assignmentSvc.TaskReportFormAssignmentError, responseSvc.TaskReportFormResponseError];
 
@@ -94,9 +96,19 @@ const getResponsePdf = handle("getResponsePdf", async (req, res) => {
   return res.status(200).send(buffer);
 });
 
+// BB-156: every questionnaire answer in one Excel (Google Forms "Responses" layout).
+const exportResponses = handle("exportResponses", async (req, res) => {
+  const report = await exportSvc.buildResponsesExport(req.user, req.query);
+  const buffer = await generateTaskReportResponsesXlsx(report);
+  res.setHeader("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet");
+  res.setHeader("Content-Disposition", `attachment; filename="${exportSvc.exportFileName(report)}"`);
+  res.setHeader("Content-Length", buffer.length);
+  return res.status(200).send(buffer);
+});
+
 module.exports = {
   list, getOne, create, update, duplicate, archive, restore, remove,
   listAssignments, setAssignment, removeAssignment,
   myPending, myOpen, myOpenActive, mySave, myResponses,
-  getResponse, getResponsePdf,
+  getResponse, getResponsePdf, exportResponses,
 };

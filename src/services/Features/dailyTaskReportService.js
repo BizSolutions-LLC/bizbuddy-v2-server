@@ -390,6 +390,7 @@ module.exports = {
   getMine,
   saveMine,
   listTeam,
+  teamUserWhere, // BB-156: questionnaire export uses the same scope
   loadForView,
   loadForPdf,
   pdfFileName,
