@@ -53,6 +53,8 @@ router.get("/me/punch/:timeLogId", ...self, c.myOpen);
 router.put("/me/punch/:timeLogId", ...self, maybeFacePhoto, c.mySave);
 
 // One answer set (owner / supervisor / admin)
+// BB-156: all answers as Excel (admins: company; supervisors: their team). Above /responses/:id.
+router.get("/responses/export", authenticate, authorizeRoles("admin", "superadmin", "supervisor"), c.exportResponses);
 router.get("/responses/:id", authenticate, c.getResponse);
 router.get("/responses/:id/pdf", authenticate, c.getResponsePdf);
 
