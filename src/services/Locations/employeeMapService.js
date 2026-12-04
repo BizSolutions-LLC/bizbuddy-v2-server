@@ -27,7 +27,7 @@
 const moment = require("moment-timezone");
 const { prisma } = require("@config/connection");
 const { HUMAN_ONLY } = require("@utils/systemAgent");
-const { buildBreadcrumbLayer } = require("@services/Locations/breadcrumbService");
+const { buildBreadcrumbLayer, BREADCRUMB_INTERVAL_MINUTES } = require("@services/Locations/breadcrumbService");
 const { personName, markerOf } = require("@services/Locations/mapPeople");
 
 const DEFAULT_TZ = "America/Los_Angeles";
@@ -193,7 +193,7 @@ async function loadSites(companyId) {
 async function loadContext(actor, query) {
   const company = await prisma.company.findUnique({
     where: { id: actor.companyId },
-    select: { id: true, name: true, timeZone: true, breadcrumbsEnabled: true, breadcrumbIntervalMinutes: true },
+    select: { id: true, name: true, timeZone: true, breadcrumbsEnabled: true },
   });
   if (!company) throw new EmployeeMapError(404, "Company not found.");
   const tz = zoneOf(company.timeZone);
@@ -321,14 +321,13 @@ async function routeLayer({ actor, company, tz, f, userWhere, selfOnly }) {
         start: f.start,
         end: f.end,
         tz,
-        intervalMinutes: company.breadcrumbIntervalMinutes,
       })
     : null;
 
   return {
     summary: {
       enabled: company.breadcrumbsEnabled,
-      intervalMinutes: company.breadcrumbIntervalMinutes,
+      intervalMinutes: BREADCRUMB_INTERVAL_MINUTES, // BB-163: fixed
       available: routesAllowed,
       reason: routesAllowed ? null : "Pick one day or one employee to see routes.",
       ...(crumbs

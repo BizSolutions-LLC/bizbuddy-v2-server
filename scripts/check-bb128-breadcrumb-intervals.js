@@ -162,7 +162,7 @@ async function main() {
 
   for (const c of companies) {
     const tz = c.timeZone || "America/Los_Angeles";
-    const intervalMin = Number(c.breadcrumbIntervalMinutes) || 5;
+    const intervalMin = 1; // BB-163: fixed every-minute collection (the Company column is no longer used)
     const to = toArg ? moment.tz(toArg, tz) : moment.tz(now, tz);
     const from = fromArg ? moment.tz(fromArg, tz) : to.clone().subtract(6, "days");
     const start = from.clone().startOf("day").toDate();

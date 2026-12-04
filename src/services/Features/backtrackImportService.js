@@ -1,8 +1,7 @@
 // src/services/Features/backtrackImportService.js
 // BB-086 — historical "backtrack" punch-log import from the legacy PadPro
-// payroll-summary CSV format. DayCare companies only (not available for
-// B&C — same gating as Driver/Aide punch types elsewhere in the importer
-// family, see BNC_COMPANY_IDS).
+// payroll-summary CSV format. Only for companies with Driver/Aide punch types
+// on (BB-162: Company.driverAideEnabled, PadPro; was "not B&C").
 //
 // Two-phase, like the schedule importer (BB-081) rather than the flat
 // punch-log importer's one-shot commit (BB-077): the synthesized times are
@@ -29,7 +28,7 @@ const {
   findCutoffForCompany,
   syncApprovalRecords,
 } = require("@controllers/Features/cutoffPeriodController");
-const { BNC_COMPANY_IDS } = require("@config/companyTypes");
+const { companyDriverAideEnabled } = require("@utils/punchTypeUtils");
 const { parseBacktrackPunchLogCsv } = require("@utils/csvBacktrackPunchLogParser");
 const { synthesizeDaySegments } = require("@utils/backtrackSegmentSynthesis");
 const { teamWhere, inTeam } = require("@services/Features/importTargets");
@@ -266,12 +265,17 @@ async function findCoveringOpenCutoffPeriod({ companyId, actingRole, actingDepar
  *     status: "ready"|"conflict"|"error"|"unresolved-employee"|"informational",
  *     reason, records, warnings }
  */
-async function previewBacktrackImport({ buffer, companyId, cutoffPeriodId, actingUserId, actingRole, actingDepartmentId }) {
-  if (BNC_COMPANY_IDS.has(companyId)) {
+// BB-162: the backtrack format builds Driver/Aide punches, so it needs the setting on.
+async function assertDriverAideOn(companyId) {
+  if (!(await companyDriverAideEnabled(companyId))) {
     const err = new Error("Backtrack import is not available for this company.");
     err.isRowCapError = true;
     throw err;
   }
+}
+
+async function previewBacktrackImport({ buffer, companyId, cutoffPeriodId, actingUserId, actingRole, actingDepartmentId }) {
+  await assertDriverAideOn(companyId);
 
   const { period, rows } = parseBacktrackPunchLogCsv(buffer);
 
@@ -409,6 +413,7 @@ async function previewBacktrackImport({ buffer, companyId, cutoffPeriodId, actin
  * Returns { created, failed, conflicted, approvalsSynced }.
  */
 async function commitBacktrackImport({ companyId, actingUserId, actingRole, actingDepartmentId, cutoffPeriodId, entries }) {
+  await assertDriverAideOn(companyId);
   if (!Array.isArray(entries) || entries.length === 0) {
     const err = new Error("No rows to import.");
     err.isRowCapError = true;

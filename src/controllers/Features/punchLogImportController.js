@@ -7,7 +7,7 @@ const {
   ImportError,
 } = require("@services/Features/punchLogImportService");
 const { buildTemplateCsv, CsvShapeError } = require("@utils/csvPunchLogParser");
-const { BNC_COMPANY_IDS } = require("@config/companyTypes");
+const { companyDriverAideEnabled } = require("@utils/punchTypeUtils");
 
 /**
  * GET /api/punch-log-import/template
@@ -20,7 +20,7 @@ const { BNC_COMPANY_IDS } = require("@config/companyTypes");
 const downloadPunchLogTemplate = async (req, res) => {
   try {
     if (!req.query.startDate && !req.query.endDate) {
-      const csv = buildTemplateCsv({ isBnc: BNC_COMPANY_IDS.has(req.user.companyId) });
+      const csv = buildTemplateCsv({ driverAide: await companyDriverAideEnabled(req.user.companyId) }); // BB-162
       res.setHeader("Content-Type", "text/csv");
       res.setHeader("Content-Disposition", 'attachment; filename="punch_log_import_template.csv"');
       return res.send(csv);

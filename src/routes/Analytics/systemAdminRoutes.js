@@ -71,6 +71,9 @@ router.get("/emails/:id", verifySystemAdmin, emailLog.getEmailDetail);
 // BB-139: blank New Business Requirement Details workbook (.xlsx) to send before provisioning
 const { getOnboardingWorkbook } = require("@controllers/Analytics/onboardingWorkbookController");
 router.get("/onboarding-workbook", verifySystemAdmin, getOnboardingWorkbook);
+// BB-164: blank Sandata EVV integration questionnaire (.xlsx) for EVV prospects
+const { getEvvWorkbook } = require("@controllers/Analytics/evvWorkbookController");
+router.get("/evv-workbook", verifySystemAdmin, getEvvWorkbook);
 
 // BB-132: Subscription plans showcase (read-only, any system admin). /overview before /:id.
 const planOverview = require("@controllers/Analytics/subscriptionPlanOverviewController");

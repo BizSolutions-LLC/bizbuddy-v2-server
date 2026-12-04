@@ -64,11 +64,12 @@ function parsePunchLogCsv(buffer) {
   return rows;
 }
 
-function guideCells(isBnc) {
+// BB-162: the Driver/Aide types are listed only when the company has them on.
+function guideCells(driverAide) {
   return {
     clockIn: TIME_HINT_IN,
     clockOut: TIME_HINT_OUT,
-    punchType: isBnc ? PUNCH_TYPE_HINT_BNC : PUNCH_TYPE_HINT_ALL,
+    punchType: driverAide ? PUNCH_TYPE_HINT_ALL : PUNCH_TYPE_HINT_BNC,
     reason: "optional",
     notes: "optional",
   };
@@ -77,12 +78,12 @@ function guideCells(isBnc) {
 // The original blank template (no date range). Its first column is `date`, so the
 // guide marker goes there; the guide row replaces the old example row, which got
 // imported if it was left in.
-function buildTemplateCsv({ isBnc = false } = {}) {
+function buildTemplateCsv({ driverAide = false } = {}) {
   const guide = {
     date: `${GUIDE_MARKER} (date: YYYY-MM-DD)`,
     employeeId: "",
     email: "",
-    ...guideCells(isBnc),
+    ...guideCells(driverAide),
   };
   const header = KNOWN_COLUMNS.join(",");
   const guideRow = KNOWN_COLUMNS.map((c) => csvCell(guide[c])).join(",");
@@ -102,11 +103,11 @@ function csvCell(value) {
  * Pre-filled template (BB-108): a guide row (never imported), then one row per
  * employee × date, employees in the order given (sorted by name), then date. Only
  * name/email/date are filled. Starts with a UTF-8 BOM so Excel keeps non-ASCII names intact.
- *   employees: [{ email, name }]   dates: ["YYYY-MM-DD", ...]   isBnc: punchType hint
+ *   employees: [{ email, name }]   dates: ["YYYY-MM-DD", ...]   driverAide: punchType hint (BB-162)
  */
-function buildPrefilledTemplateCsv({ employees, dates, isBnc = false }) {
+function buildPrefilledTemplateCsv({ employees, dates, driverAide = false }) {
   const blanks = PREFILLED_COLUMNS.slice(3).map(() => "");
-  const guide = { name: GUIDE_MARKER, email: "", date: "YYYY-MM-DD", ...guideCells(isBnc) };
+  const guide = { name: GUIDE_MARKER, email: "", date: "YYYY-MM-DD", ...guideCells(driverAide) };
   const lines = [PREFILLED_COLUMNS.join(","), PREFILLED_COLUMNS.map((c) => csvCell(guide[c])).join(",")];
   for (const e of employees) {
     for (const date of dates) {

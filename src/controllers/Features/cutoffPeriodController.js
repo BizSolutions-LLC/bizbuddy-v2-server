@@ -15,6 +15,7 @@
 //  - 'rejected' status treated same as 'excluded' in all business logic checks
 //  - Old records without companyId fall back to creator.companyId lookup
 
+const { requestsForPeriod } = require("@services/Features/overtimeRequestService"); // BB-161
 const { prisma } = require("@config/connection");
 const { HUMAN_ONLY } = require("@utils/systemAgent");
 const { Prisma } = require("@prisma/client");
@@ -23,6 +24,8 @@ const { randomUUID } = require("crypto");
 const { createNotification } = require("@services/notificationService");
 const { resolveDriverAideSegments, computeTimeLogSummary } = require("@services/timeLogComputeService");
 const { applyAutoBreaks } = require("@services/autoBreakService");
+const { findShiftForPunch } = require("@services/Cutoff/shiftLookupUtils");
+const { startSync, getJob: getSyncJob, currentJob: currentSyncJob, publicJob: publicSyncJob } = require("@services/Cutoff/cutoffSyncService");
 const { BNC_COMPANY_IDS } = require("@config/companyTypes");
 const daycareCutoffStrategy                        = require("@services/Cutoff/daycareCutoffStrategy");
 const { syncApprovedSegmentsToTimeLog, syncApprovedRegularToTimeLog } = daycareCutoffStrategy;
@@ -33,7 +36,7 @@ const { calcDailyHours } = require("@utils/leaveUtils");
 const { DRIVER_SEGMENT_MAP, isDriverSegmentPunchType } = require("@utils/punchTypeUtils");
 const { generatePayrollExportForCutoffPeriod } = require("@services/Payroll/payrollExportService");
 const {
-  recordStatusEvent, historyFor, historySummary, outdatedExports, wasReopened, paymentDateReached, ymd: cutoffYmd,
+  recordStatusEvent, historyFor, historySummary, statusHistoryOnly, outdatedExports, wasReopened, paymentDateReached, ymd: cutoffYmd,
 } = require("@services/Cutoff/cutoffStatusEventService");
 const { applyFixedHoursForCutoff, getFixedHoursForCutoff, updateFixedHours, getOffDayTimeLogIds } = require("@services/Cutoff/fixedHoursService");
 
@@ -570,7 +573,7 @@ const getCutoffPeriodById = async (req, res) => {
     const history = (await historyFor([id])).get(id) || [];
     return res.status(200).json({
       message: "Cutoff period retrieved successfully.",
-      data: { ...full, statusHistory: history, ...historySummary(history) },
+      data: { ...full, statusHistory: statusHistoryOnly(history), ...historySummary(history) },
     });
   } catch (error) {
     console.error("❌ getCutoffPeriodById:", error);
@@ -1041,10 +1044,19 @@ async function syncApprovalRecords(cutoffPeriod, companyId, companyTimezone = "U
  * Useful for cutoffs created before the auto-sync was added, or when new
  * punch logs are added after the cutoff was generated.
  */
+/**
+ * POST /api/cutoff-periods/:id/sync[?async=1]
+ * BB-121 follow-up: runs as a job (cutoffSyncService) with three steps.
+ *   ?async=1 → 202 { data: job } at once; poll GET /:id/sync/:syncId (or /current).
+ *              A second call while one runs returns the same job (202).
+ *   no flag  → the old blocking call: waits and returns { created, total, recomputed,
+ *              recomputeFailed, otRecomputed }; 409 SYNC_IN_PROGRESS if one is running.
+ */
 const syncCutoffApprovals = async (req, res) => {
   try {
     const { id } = req.params;
     const companyId = req.user.companyId;
+    const asJob = req.query.async === "1" || req.query.async === "true" || req.body?.async === true;
 
     const cutoffPeriod = await findCutoffForCompany(id, companyId);
     if (!cutoffPeriod) {
@@ -1062,80 +1074,27 @@ const syncCutoffApprovals = async (req, res) => {
     });
     const companyTimezone = company?.timeZone || "UTC";
 
-    const created = await syncApprovalRecords(cutoffPeriod, companyId, companyTimezone);
-
-    // Re-run computeTimeLogSummary for every timelog in the period.
-    // Picks up shifts that were assigned after the original clock-out compute
-    // (stale scheduledHours / lateHours / undertimeHours on the TimeLog record).
-    const endDateStr  = new Date(cutoffPeriod.periodEnd).toISOString().slice(0, 10);
-    const periodEndEOD = moment.tz(endDateStr, companyTimezone).endOf("day").toDate();
-
-    // Recompute all completed timelogs in the period — picks up shifts assigned
-    // after the original clock-out compute (stale scheduledHours, lateHours,
-    // undertimeHours, lunchDeductionMinutes on the TimeLog record).
-    const timelogs = await prisma.timeLog.findMany({
-      where: {
-        timeIn:  { gte: cutoffPeriod.periodStart, lte: periodEndEOD },
-        timeOut: { not: null },
-        user:    { companyId },
-      },
-      select: { id: true, userId: true, punchType: true },
+    const { job, promise, alreadyRunning } = await startSync({
+      cutoffPeriod, companyId, companyTimezone, actor: req.user,
+      createRows: () => syncApprovalRecords(cutoffPeriod, companyId, companyTimezone),
     });
 
-    let recomputed     = 0;
-    let recomputeFailed = 0;
-    const BATCH = 20;
-    for (let i = 0; i < timelogs.length; i += BATCH) {
-      const batch = timelogs.slice(i, i + BATCH);
-      const results = await Promise.allSettled(
-        batch.map(async (tl) => {
-          await applyAutoBreaks(tl.id, tl.userId);
-          await computeTimeLogSummary(tl.id);
-          // DRIVER_AIDE: this recompute overwrites TimeLog.*SegmentHours with raw,
-          // grace-unaware values. If all 3 segments are already approved, immediately
-          // re-sync the approved (grace/raw-aware) actualHours back — otherwise this
-          // routine recompute silently clobbers already-correct payroll display data
-          // (see BB-040 backjob).
-          if (tl.punchType === "DRIVER_AIDE") {
-            await syncApprovedSegmentsToTimeLog(tl.id, cutoffPeriod.id);
-          } else if (tl.punchType === "REGULAR") {
-            // Same clobber risk for REGULAR: computeTimeLogSummary above just
-            // overwrote netWorkedHours with the raw pre-approval value, discarding
-            // an already-approved actualHours that may legitimately differ (e.g.
-            // Raw-mode approval doesn't apply the early-clock-in grace snap).
-            const approval = await prisma.timeLogApproval.findFirst({
-              where:  { timeLogId: tl.id, cutoffPeriodId: cutoffPeriod.id, status: "approved" },
-              select: { actualHours: true },
-            });
-            if (approval?.actualHours != null) {
-              await syncApprovedRegularToTimeLog(tl.id, parseFloat(approval.actualHours.toString()));
-            }
-          }
-        })
-      );
-      for (const r of results) {
-        if (r.status === "fulfilled") recomputed++;
-        else {
-          console.error(`[sync] recompute failed:`, r.reason?.message);
-          recomputeFailed++;
-        }
-      }
+    if (asJob) {
+      return res.status(202).json({
+        message: alreadyRunning ? "Sync already running." : "Sync started.",
+        data:    publicSyncJob(job),
+      });
     }
 
-    const total = await prisma.timeLogApproval.count({
-      where: { cutoffPeriodId: id },
-    });
-
-    // Recompute OT blocks for all employees in this cutoff — picks up any logic
-    // changes (e.g. TRAINING exclusion) and resets changed blocks to pending.
-    let otRecomputed = false;
-    try {
-      await recomputeAllOtForCutoff(id, companyId);
-      otRecomputed = true;
-    } catch (otErr) {
-      console.error("[sync] OT recompute failed:", otErr.message);
+    if (alreadyRunning) {
+      return res.status(409).json({
+        message: "Sync is already running on this cutoff.",
+        code:    "SYNC_IN_PROGRESS",
+        syncId:  job.syncId,
+      });
     }
 
+    const { created, total, recomputed, recomputeFailed, otRecomputed } = await promise;
     const parts = [];
     if (created > 0)         parts.push(`${created} new approval record(s) created`);
     if (recomputed > 0)      parts.push(`${recomputed} time log(s) recomputed`);
@@ -1150,6 +1109,24 @@ const syncCutoffApprovals = async (req, res) => {
     console.error("❌ syncCutoffApprovals:", error);
     return res.status(500).json({ message: "Internal server error.", error: error.message });
   }
+};
+
+/**
+ * GET /api/cutoff-periods/:id/sync/:syncId   (syncId = "current" → running or latest kept job)
+ * BB-121 follow-up: progress of a sync job. 404 when the job is unknown (finished > 10 min
+ * ago, or the server restarted mid-sync → the page offers to run Sync again).
+ */
+const getSyncStatus = async (req, res) => {
+  const { id, syncId } = req.params;
+  const cutoffPeriod = await findCutoffForCompany(id, req.user.companyId);
+  if (!cutoffPeriod) return res.status(404).json({ message: "Cutoff period not found." });
+
+  const job = syncId === "current" ? currentSyncJob(id) : getSyncJob(id, syncId);
+  if (!job) {
+    if (syncId === "current") return res.status(200).json({ data: null });
+    return res.status(404).json({ message: "Sync not found. It may have been interrupted — run Sync again.", code: "SYNC_NOT_FOUND" });
+  }
+  return res.status(200).json({ data: publicSyncJob(job) });
 };
 
 /**
@@ -1265,6 +1242,20 @@ const getCutoffApprovals = async (req, res) => {
     });
 
     const enriched = await enrichApprovals(approvals, gracePeriodMinutes, companyTimezone);
+
+    // BB-121: the shift a decided day was approved against (multi-shift picker),
+    // shown on the page next to approvalMode ("Scheduled · Whole Day 2").
+    const approvedShiftIds = [...new Set(enriched.map((a) => a.approvedShiftId).filter(Boolean))];
+    const approvedShiftRows = approvedShiftIds.length
+      ? await prisma.shift.findMany({
+          where:  { id: { in: approvedShiftIds }, companyId },
+          select: { id: true, shiftName: true, startTime: true, endTime: true, timeZone: true, crossesMidnight: true },
+        })
+      : [];
+    const approvedShiftById = new Map(approvedShiftRows.map((sh) => [sh.id, sh]));
+    for (const a of enriched) {
+      a.approvedShift = a.approvedShiftId ? approvedShiftById.get(a.approvedShiftId) ?? null : null;
+    }
 
     // ✅ Normalize legacy 'rejected' → 'excluded' in response
     const normalized = enriched.map((a) => ({
@@ -1576,15 +1567,20 @@ const getCutoffApprovals = async (req, res) => {
     );
     const standaloneLeaves = standaloneLeavesNested.flat();
 
-    // For B&C: batch-attach available shifts per punch so the client can render
-    // the shift picker on "Approve Schedule" without a separate API call.
-    if (BNC_COMPANY_IDS.has(companyId) && withLeaveContext.length > 0) {
+    // BB-121: attach the punch's shifts for EVERY company (was B&C only), so the
+    // client can render the Scheduled shift picker (multi-shift days must pick:
+    // SHIFT_REQUIRED) and grey out Scheduled when there's none (NO_SHIFT_FOR_DAY).
+    // Same rule as the approval (findShiftForPunch): a shift belongs to its assigned
+    // date IN THE SHIFT'S ZONE (Manila shift = next LA day); recurring schedule as
+    // fallback (DayCare). startTime/endTime stay "HH:mm" (B&C picker format).
+    if (withLeaveContext.length > 0) {
+      const DAY_MS   = 24 * 60 * 60 * 1000;
       const userIds  = [...new Set(withLeaveContext.map((a) => a.timeLog.userId))];
       const dates    = withLeaveContext
         .map((a) => moment.tz(a.timeLog.timeIn, companyTimezone).format("YYYY-MM-DD"))
         .sort();
-      const rangeStart = new Date(dates[0]);
-      const rangeEnd   = new Date(`${dates[dates.length - 1]}T23:59:59.999Z`);
+      const rangeStart = new Date(new Date(`${dates[0]}T00:00:00.000Z`).getTime() - DAY_MS);
+      const rangeEnd   = new Date(new Date(`${dates[dates.length - 1]}T23:59:59.999Z`).getTime() + DAY_MS);
 
       const shiftRows = await prisma.userShift.findMany({
         where: {
@@ -1593,41 +1589,63 @@ const getCutoffApprovals = async (req, res) => {
           status:       { not: "cancelled" },
         },
         include: {
-          shift: { select: { id: true, shiftName: true, startTime: true, endTime: true } },
+          shift: { select: { id: true, shiftName: true, startTime: true, endTime: true, timeZone: true, crossesMidnight: true } },
         },
       });
 
-      const shiftMap = {};
-      shiftRows.forEach((s) => {
-        const dateStr = (s.assignedDate instanceof Date
-          ? s.assignedDate.toISOString()
-          : String(s.assignedDate)).slice(0, 10);
-        const key = `${s.userId}:${dateStr}`;
-        if (!shiftMap[key]) shiftMap[key] = [];
-        if (s.shift?.id && !shiftMap[key].some((x) => x.id === s.shift.id)) {
-          // startTime/endTime are @db.Time(6) — Prisma returns Date objects that
-          // serialize to ISO strings. Format as "HH:mm" for the shift picker display.
-          const toHHMM = (t) => t instanceof Date
-            ? `${String(t.getUTCHours()).padStart(2, "0")}:${String(t.getUTCMinutes()).padStart(2, "0")}`
-            : String(t).slice(0, 5);
-          shiftMap[key].push({
-            id:        s.shift.id,
-            shiftName: s.shift.shiftName,
-            startTime: toHHMM(s.shift.startTime),
-            endTime:   toHHMM(s.shift.endTime),
-          });
-        }
+      // startTime/endTime are @db.Time(6) — format as "HH:mm" for the picker.
+      const toHHMM = (t) => t instanceof Date
+        ? `${String(t.getUTCHours()).padStart(2, "0")}:${String(t.getUTCMinutes()).padStart(2, "0")}`
+        : String(t).slice(0, 5);
+      const shaped = (sh) => ({
+        id:              sh.id,
+        shiftName:       sh.shiftName,
+        startTime:       toHHMM(sh.startTime),
+        endTime:         toHHMM(sh.endTime),
+        timeZone:        sh.timeZone ?? null,       // null = company zone
+        crossesMidnight: !!sh.crossesMidnight,
+      });
+      const zoneOf = (sh) => (sh?.timeZone && moment.tz.zone(sh.timeZone) ? sh.timeZone : companyTimezone);
+
+      const byUserDate = {}; // "userId:assignedDate" → UserShift[]
+      shiftRows.forEach((us) => {
+        if (!us.shift) return;
+        const key = `${us.userId}:${us.assignedDate.toISOString().slice(0, 10)}`;
+        (byUserDate[key] ||= []).push(us);
       });
 
-      withLeaveContext.forEach((a) => {
-        const punchDate = moment.tz(a.timeLog.timeIn, companyTimezone).format("YYYY-MM-DD");
-        a.availableShifts = shiftMap[`${a.timeLog.userId}:${punchDate}`] ?? [];
-      });
+      const fallbackCache = new Map(); // "userId|companyDay" → shaped[] (recurring schedule)
+      for (const a of withLeaveContext) {
+        const timeIn     = a.timeLog.timeIn;
+        const companyDay = moment.tz(timeIn, companyTimezone);
+        const list = [];
+        for (const offset of [-1, 0, 1]) {
+          const dateStr = companyDay.clone().add(offset, "day").format("YYYY-MM-DD");
+          for (const us of byUserDate[`${a.timeLog.userId}:${dateStr}`] ?? []) {
+            if (moment(timeIn).tz(zoneOf(us.shift)).format("YYYY-MM-DD") !== dateStr) continue;
+            if (!list.some((x) => x.id === us.shift.id)) list.push(shaped(us.shift));
+          }
+        }
+        if (!list.length && !BNC_COMPANY_IDS.has(companyId)) {
+          const key = `${a.timeLog.userId}|${companyDay.format("YYYY-MM-DD")}`;
+          if (!fallbackCache.has(key)) {
+            const pick = await findShiftForPunch({
+              userId: a.timeLog.userId, timeIn, timeOut: a.timeLog.timeOut,
+              departmentId: a.timeLog.user?.departmentId, companyId, companyTz: companyTimezone,
+            }).catch(() => null);
+            fallbackCache.set(key, pick?.userShift?.shift ? [shaped(pick.userShift.shift)] : []);
+          }
+          list.push(...fallbackCache.get(key));
+        }
+        a.availableShifts = list;
+      }
     }
 
-    // Fetch OT blocks for companies that use block-based OT (B&C daily, DayCare cutoff-basis).
-    // The client uses these to render the OT approval row per employee.
-    const hasOtBlocks = BNC_COMPANY_IDS.has(companyId) || otBasis === "cutoff";
+    // Fetch OT blocks for every company. The client uses these to render the OT
+    // approval row per employee.
+    // BB-121: was B&C or cutoff-basis only, so DayCare + daily companies
+    // (BizSolutions LLC) had blocks computed but never shown, approved or paid.
+    const hasOtBlocks = true;
     let otBlocks = [];
     if (hasOtBlocks) {
       otBlocks = await prisma.cutoffOtBlock.findMany({
@@ -1710,7 +1728,9 @@ const getCutoffApprovals = async (req, res) => {
           // For daily OT, scope breakdown to just the block's calendar date.
           const days = otBasis === "daily"
             ? (() => {
-                const blockDate = moment.tz(block.date, companyTimezone).format("YYYY-MM-DD");
+                // BB-121: block.date is @db.Date (UTC midnight) — read the ISO date.
+                // The company-zone read gave the previous day west of UTC (empty breakdown).
+                const blockDate = moment.utc(block.date).format("YYYY-MM-DD");
                 const entry = userDates[blockDate];
                 return entry ? buildDays({ [blockDate]: entry }) : [];
               })()
@@ -1738,12 +1758,22 @@ const getCutoffApprovals = async (req, res) => {
     // BB-089: flat-hours rows (already approved, editable) for fixed-hours employees.
     const fixedHours = await getFixedHoursForCutoff(cutoffPeriod);
 
+    // BB-161: OT pre-approval rule — the rule and the period's OT requests (pending +
+    // approved), so the page can show "OT request pending" and approve it in place.
+    const { otPreApproval, otRequests } = await requestsForPeriod(
+      companyId,
+      moment.utc(cutoffPeriod.periodStart).format("YYYY-MM-DD"),
+      moment.utc(cutoffPeriod.periodEnd).format("YYYY-MM-DD"),
+    );
+
     return res.status(200).json({
       message:               "Approvals retrieved successfully.",
       data:                  withLeaveContext,
       leaves:                standaloneLeaves,
       otBlocks,
       fixedHours,
+      otPreApproval,   // BB-161
+      otRequests,      // BB-161
       gracePeriodMinutes,
       companyTimezone,
       otBasis,
@@ -1833,7 +1863,8 @@ const updateSingleApproval = async (req, res) => {
     return res.status(200).json(result);
   } catch (error) {
     if (error.statusCode) {
-      return res.status(error.statusCode).json({ message: error.message });
+      // BB-121: code = SHIFT_REQUIRED | SHIFT_NOT_ON_DAY | EDIT_REASON_REQUIRED (when set)
+      return res.status(error.statusCode).json({ message: error.message, ...(error.code && { code: error.code }) });
     }
     console.error("❌ updateSingleApproval:", error);
     return res.status(500).json({ message: "Internal server error.", error: error.message });
@@ -2104,6 +2135,8 @@ const resetApproval = async (req, res) => {
         actualHours:      null,
         approvedClockIn:  null,
         approvedClockOut: null,
+        approvalMode:     null, // BB-121
+        approvedShiftId:  null, // BB-121
         approvedBy:       null,
         approvedAt:       null,
         editedHours:      null,
@@ -2328,6 +2361,7 @@ module.exports = {
   getCutoffApprovals,
   getPendingApprovals,
   syncCutoffApprovals,
+  getSyncStatus,
   bulkUpdateApprovals,
   updateSingleApproval,
   resolveConflict,

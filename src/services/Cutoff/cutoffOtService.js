@@ -26,6 +26,15 @@ const { getOffDayTimeLogIds } = require("@services/Cutoff/fixedHoursService");
 
 // BB-089: null when the user isn't on fixed hours in this cutoff, otherwise
 // the Set of their off-day TimeLog ids.
+// BB-161: null when the company's OT pre-approval rule is off; otherwise the
+// approved requested OT hours of the user between fromYmd and toYmd (calendar dates).
+async function preApprovalCap(companyId, userId, fromYmd, toYmd) {
+  const { otRule, approvedHoursBetween } = require("@services/Features/overtimeRequestService");
+  const rule = await otRule(companyId);
+  if (!rule.enabled) return null;
+  return approvedHoursBetween(userId, fromYmd, toYmd);
+}
+
 async function fixedHoursOffDays(cutoffPeriodId, userId) {
   const row = await prisma.cutoffFixedHours.findUnique({
     where:  { cutoffPeriodId_userId: { cutoffPeriodId, userId } },
@@ -98,8 +107,13 @@ async function computeOtForEmployeeDay(cutoffPeriodId, userId, dateStr, companyI
     return sum + parseFloat(a.timeLog?.netWorkedHours?.toString() ?? 0);
   }, 0);
 
-  const otHours = parseFloat(Math.max(0, totalHours - threshold).toFixed(2));
+  let otHours = parseFloat(Math.max(0, totalHours - threshold).toFixed(2));
   const date    = new Date(dateStr);
+
+  // BB-161: OT pre-approval rule — OT can't exceed the APPROVED requested hours
+  // for that day (none → no OT block).
+  const preCap = await preApprovalCap(companyId, userId, dateStr, dateStr);
+  if (preCap != null) otHours = parseFloat(Math.min(otHours, preCap).toFixed(2));
 
   if (otHours > 0) {
     const existing = await prisma.cutoffOtBlock.findUnique({
@@ -150,7 +164,7 @@ async function computeOtForCutoffBasis(cutoffPeriodId, userId, companyId) {
 
   const cutoffPeriod = await prisma.cutoffPeriod.findUnique({
     where:  { id: cutoffPeriodId },
-    select: { periodEnd: true },
+    select: { periodStart: true, periodEnd: true },
   });
   if (!cutoffPeriod) return;
 
@@ -186,8 +200,17 @@ async function computeOtForCutoffBasis(cutoffPeriodId, userId, companyId) {
     return sum + hours;
   }, 0);
 
-  const otHours = parseFloat(Math.max(0, otBasisHours - threshold).toFixed(2));
+  let otHours = parseFloat(Math.max(0, otBasisHours - threshold).toFixed(2));
   const date    = cutoffPeriod.periodEnd;
+
+  // BB-161: OT pre-approval rule — cutoff OT can't exceed the APPROVED requested
+  // hours on the cutoff's days (none → no OT block).
+  const preCap = await preApprovalCap(
+    companyId, userId,
+    moment.utc(cutoffPeriod.periodStart).format("YYYY-MM-DD"),
+    moment.utc(cutoffPeriod.periodEnd).format("YYYY-MM-DD"),
+  );
+  if (preCap != null) otHours = parseFloat(Math.min(otHours, preCap).toFixed(2));
 
   if (otHours > 0) {
     const existing = await prisma.cutoffOtBlock.findUnique({

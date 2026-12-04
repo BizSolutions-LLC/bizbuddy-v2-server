@@ -7,10 +7,14 @@ const { computeTimeLogSummary } = require("@services/timeLogComputeService");
 const { createLiveUser, removeLiveUser } = require("@services/liveUserService");
 const { applyAutoBreaks } = require("@services/autoBreakService");
 const { clockOutPrompt, prepareClockOutTaskReport, TaskReportFormResponseError } = require("@services/Features/taskReportFormResponseService"); // BB-129 phase 2
+const { discard: discardSignatures } = require("@services/Features/taskReportSignatureService"); // BB-158
 const { BNC_COMPANY_IDS } = require("@config/companyTypes");
 const { matchShiftToWindow } = require("@services/timeLogComputeUtils");
 const moment = require("moment-timezone");
-const { resolvePunchType, punchTypeFromReason } = require("@utils/punchTypeUtils");
+const {
+  resolvePunchType, punchTypeFromReason, allowedPunchType, companyDriverAideEnabled,
+  isDriverSegmentPunchType, DRIVER_AIDE_OFF, DRIVER_AIDE_OFF_MESSAGE,
+} = require("@utils/punchTypeUtils");
 const { resolvePunchProof, withPunchProof } = require("@utils/punchDeviceProof"); // BB-134
 const facePhotos = require("@services/Features/punchFacePhotoService"); // BB-141
 const { punchDisplay } = require("@services/TimeLogs/punchDisplay"); // BB-126
@@ -203,7 +207,11 @@ const timeIn = async (req, res) => {
 
     const actualTimeIn = localTimestamp ? new Date(localTimestamp) : new Date();
 
-    const resolvedPunchType = resolvePunchType({ punchType, reason });
+    // BB-162: Driver/Aide types only while the company has them on; else REGULAR.
+    const resolvedPunchType = allowedPunchType(
+      resolvePunchType({ punchType, reason }),
+      await companyDriverAideEnabled(req.user.companyId)
+    );
 
     // ✅ Validate remarks — must be an array of objects with type + message
     // Sanitize to prevent storing arbitrary data
@@ -337,7 +345,10 @@ const timeOut = async (req, res) => {
     };
 
     if (punchType && VALID_PUNCH_TYPES.includes(punchType)) {
-      updateData.punchType = punchType;
+      // BB-162: Driver/Aide types only while the company has them on; else REGULAR.
+      updateData.punchType = isDriverSegmentPunchType(punchType)
+        ? allowedPunchType(punchType, await companyDriverAideEnabled(req.user.companyId))
+        : punchType;
     } else {
       const fromReason = punchTypeFromReason(reason);
       if (fromReason) updateData.punchType = fromReason;
@@ -371,6 +382,7 @@ const timeOut = async (req, res) => {
       try {
         photoOut = await facePhotos.uploadPhoto({ req, kind: "out", capturedAt: actualTimeOut, location, deviceInfo });
       } catch (faceErr) {
+        discardSignatures(prepared.signatureKeys); // BB-158
         return sendFacePhotoError(res, faceErr);
       }
       updateData.facePhotos = { create: photoOut.data };
@@ -394,6 +406,7 @@ const timeOut = async (req, res) => {
       }
     } catch (writeErr) {
       if (photoOut) facePhotos.discard(photoOut.key);
+      discardSignatures(prepared.signatureKeys); // BB-158
       if (writeErr?.code === "P2002") {
         return res.status(409).json({
           message: "This questionnaire was just saved elsewhere. Reload and try again.",
@@ -1106,90 +1119,78 @@ const getCompanyTimeLogs = async (req, res) => {
 
     if (rows.length) {
       const userIds = [...new Set(rows.map((r) => r.userId))];
+      const DAY_MS  = 24 * 60 * 60 * 1000;
+
+      // BB-121: a shift belongs to its assigned date IN THE SHIFT'S ZONE
+      // (Shift.timeZone, else the company zone). A Manila shift in a Los Angeles
+      // company is assigned to the Manila date, which is the NEXT LA day, so
+      // filing shifts under the punch's company-zone date attached the wrong
+      // day's shift (or none: LA Sunday punch = Manila Monday shift). Load the
+      // company dates ±1 day, then keep the shifts whose assigned date is the
+      // punch's date in that shift's zone. LA / no-zone shifts: same as before.
+      const shiftZone  = (shift) => (shift?.timeZone && moment.tz.zone(shift.timeZone) ? shift.timeZone : tz);
+      const punchDates = rows.map((r) => moment(r.timeIn).tz(tz).format("YYYY-MM-DD")).sort();
+      const shiftRows  = await prisma.userShift.findMany({
+        where: {
+          userId:       { in: userIds },
+          assignedDate: {
+            gte: new Date(new Date(`${punchDates[0]}T00:00:00.000Z`).getTime() - DAY_MS),
+            lte: new Date(new Date(`${punchDates[punchDates.length - 1]}T23:59:59.999Z`).getTime() + DAY_MS),
+          },
+          status:       { not: "cancelled" },
+        },
+        include: { shift: true },
+      });
+
+      // Map: "userId:YYYY-MM-DD" (assigned date) → [shaped shift objects]
+      const shiftMap = {};
+      shiftRows.forEach((s) => {
+        const dateStr = s.assignedDate.toISOString().slice(0, 10);
+        const key     = `${s.userId}:${dateStr}`;
+        if (!shiftMap[key]) shiftMap[key] = [];
+        if (s.shift?.id && shiftMap[key].some((x) => x.shift.id === s.shift.id)) return;
+        shiftMap[key].push({
+          id:           s.id,
+          assignedDate: dateStr,
+          shift: {
+            id:              s.shift?.id        ?? null,
+            shiftName:       s.shift?.shiftName ?? null,
+            startTime:       s.shift?.startTime ?? null,
+            endTime:         s.shift?.endTime   ?? null,
+            timeZone:        s.shift?.timeZone  ?? null,          // BB-121
+            crossesMidnight: s.shift?.crossesMidnight ?? false,   // BB-121
+          },
+        });
+      });
+
+      /** The punch's shifts: assigned on the punch's date in each shift's own zone. */
+      const shiftsForPunch = (r) => {
+        const companyDay = moment(r.timeIn).tz(tz);
+        const out = [];
+        for (const offset of [-1, 0, 1]) {
+          const dateStr = companyDay.clone().add(offset, "day").format("YYYY-MM-DD");
+          for (const us of shiftMap[`${r.userId}:${dateStr}`] ?? []) {
+            if (moment(r.timeIn).tz(shiftZone(us.shift)).format("YYYY-MM-DD") === dateStr) out.push(us);
+          }
+        }
+        return out;
+      };
 
       if (isBnC) {
-        // BNC: query UserShifts by punch date so historical records show
-        // the correct shift, not today's. Then use matchShiftToWindow to
-        // pin each punch to its specific shift window.
-        const punchDates = rows.map((r) => moment(r.timeIn).tz(tz).format("YYYY-MM-DD")).sort();
-        const rangeStart = new Date(punchDates[0]);
-        const rangeEnd   = new Date(punchDates[punchDates.length - 1]);
-
-        const shiftRows = await prisma.userShift.findMany({
-          where: {
-            userId:       { in: userIds },
-            assignedDate: { gte: rangeStart, lte: rangeEnd },
-            status:       { not: "cancelled" },
-          },
-          include: { shift: true },
-        });
-
-        // Map: "userId:YYYY-MM-DD" → [shaped shift objects]
-        const shiftMap = {};
-        shiftRows.forEach((s) => {
-          const dateStr = s.assignedDate instanceof Date
-            ? s.assignedDate.toISOString().slice(0, 10)
-            : String(s.assignedDate).slice(0, 10);
-          const key = `${s.userId}:${dateStr}`;
-          if (!shiftMap[key]) shiftMap[key] = [];
-          const shaped = {
-            id:           s.id,
-            assignedDate: dateStr,
-            shift: {
-              id:        s.shift?.id        ?? null,
-              shiftName: s.shift?.shiftName ?? null,
-              startTime: s.shift?.startTime ?? null,
-              endTime:   s.shift?.endTime   ?? null,
-            },
-          };
-          if (!shiftMap[key].some((x) => x.shift.id === shaped.shift.id)) {
-            shiftMap[key].push(shaped);
-          }
-        });
-
+        // BNC: several shifts a day — pin each punch to its shift window.
         rows.forEach((r) => {
-          const punchDate = moment(r.timeIn).tz(tz).format("YYYY-MM-DD");
-          const key       = `${r.userId}:${punchDate}`;
-          const shifts    = shiftMap[key] ?? [];
-          const matched   = shifts.length > 1
-            ? matchShiftToWindow(shifts, new Date(r.timeIn), new Date(r.timeOut ?? r.timeIn), tz)
+          const shifts  = shiftsForPunch(r);
+          const matched = shifts.length > 1
+            ? matchShiftToWindow(shifts, new Date(r.timeIn), new Date(r.timeOut ?? r.timeIn), shiftZone(shifts[0].shift))
             : shifts[0] ?? null;
           r.userShift  = matched;
           r.userShifts = shifts;
           r.shiftToday = shifts.map((s) => s.shift.shiftName).filter(Boolean);
         });
-
       } else {
-        // BB-126 fix: DayCare also loads the shifts of each PUNCH'S date (it loaded
-        // today's for every row, so older punches showed today's shift or none).
-        // assignedDate is @db.Date: compare by the punch's company-zone calendar date.
-        const punchDates = rows.map((r) => moment(r.timeIn).tz(tz).format("YYYY-MM-DD")).sort();
-        const shiftRows = await prisma.userShift.findMany({
-          where: {
-            userId:       { in: userIds },
-            assignedDate: { gte: new Date(`${punchDates[0]}T00:00:00.000Z`), lte: new Date(`${punchDates[punchDates.length - 1]}T23:59:59.999Z`) },
-            status:       { not: "cancelled" },
-          },
-          include: { shift: true },
-        });
-        const shiftMap = {};
-        shiftRows.forEach((s) => {
-          const key = `${s.userId}:${s.assignedDate.toISOString().slice(0, 10)}`;
-          if (!shiftMap[key]) shiftMap[key] = [];
-          if (s.shift?.id && shiftMap[key].some((x) => x.shift.id === s.shift.id)) return;
-          shiftMap[key].push({
-            id:           s.id,
-            assignedDate: s.assignedDate.toISOString().slice(0, 10),
-            shift: {
-              id:        s.shift?.id        ?? null,
-              shiftName: s.shift?.shiftName ?? null,
-              startTime: s.shift?.startTime ?? null,
-              endTime:   s.shift?.endTime   ?? null,
-            },
-          });
-        });
+        // BB-126: DayCare loads the shifts of each PUNCH'S date (not today's).
         rows.forEach((r) => {
-          const shifts  = shiftMap[`${r.userId}:${moment(r.timeIn).tz(tz).format("YYYY-MM-DD")}`] ?? [];
+          const shifts  = shiftsForPunch(r);
           r.shiftToday  = shifts.map((s) => s.shift.shiftName).filter(Boolean).join(", ") || "—";
           r.userShifts  = shifts;
           // Driver/Aide days have several shifts: the regular one is the punch's shift.
@@ -1462,6 +1463,10 @@ const updatePunchType = async (req, res) => {
 
     if (!VALID_PUNCH_TYPES.includes(punchType))
       return res.status(400).json({ message: `Invalid punchType. Allowed: ${VALID_PUNCH_TYPES.join(", ")}` });
+
+    // BB-162: an admin can't set a Driver/Aide type while the company has them off.
+    if (isDriverSegmentPunchType(punchType) && !(await companyDriverAideEnabled(req.user.companyId)))
+      return res.status(400).json({ code: DRIVER_AIDE_OFF, message: DRIVER_AIDE_OFF_MESSAGE });
 
     const log = await prisma.timeLog.findUnique({
       where:  { id },

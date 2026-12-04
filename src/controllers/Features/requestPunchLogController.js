@@ -4,9 +4,11 @@ const { prisma } = require("@config/connection");
 const { HUMAN_ONLY } = require("@utils/systemAgent");
 const { createNotification } = require("@services/notificationService");
 const moment = require("moment-timezone");
-const { resolvePunchType, applyTrainingHours, VALID_PUNCH_TYPES, isDriverSegmentPunchType } = require("@utils/punchTypeUtils");
+const {
+  resolvePunchType, applyTrainingHours, VALID_PUNCH_TYPES, isDriverSegmentPunchType,
+  allowedPunchType, companyDriverAideEnabled,
+} = require("@utils/punchTypeUtils");
 const { computeTimeLogSummary } = require("@services/timeLogComputeService");
-const { BNC_COMPANY_IDS } = require("@config/companyTypes");
 
 function parseClockTime(str, companyTimezone) {
   if (/Z$|[+-]\d{2}:\d{2}$/.test(str)) {
@@ -58,7 +60,11 @@ async function findOverlappingLog(userId, clockIn, clockOut) {
 // is the approver's explicit call (e.g. editing hours before approving), not an
 // automatic system assumption (BB-065).
 async function createTimeLogFromRequest({ userId, companyId, timeIn, timeOut, requestedPunchType, reason }) {
-  const punchType = resolvePunchType({ punchType: requestedPunchType, reason });
+  // BB-162: a request approved after the company switched Driver/Aide off becomes REGULAR.
+  const punchType = allowedPunchType(
+    resolvePunchType({ punchType: requestedPunchType, reason }),
+    await companyDriverAideEnabled(companyId)
+  );
 
   let newTimeLog = await prisma.timeLog.create({
     data: {
@@ -149,14 +155,16 @@ const submitRequestPunchLog = async (req, res) => {
     }
 
     // punchType is optional — omitted/REGULAR/TRAINING behave exactly as before.
-    // Driver/Aide correction types (BB-065) are only meaningful for DayCare companies —
-    // BNC doesn't use this concept at all, so reject rather than silently accept.
-    if (punchType !== undefined && punchType !== null) {
-      if (!VALID_PUNCH_TYPES.includes(punchType)) {
-        return res.status(400).json({ message: `Invalid punchType: ${punchType}` });
+    // BB-162: Driver/Aide types (BB-065) only while the company has them on
+    // (Company.driverAideEnabled, PadPro); otherwise stored as REGULAR.
+    // Replaces the old B&C-only refusal (B&C has the setting off).
+    let requestedType = punchType ?? null;
+    if (requestedType !== null) {
+      if (!VALID_PUNCH_TYPES.includes(requestedType)) {
+        return res.status(400).json({ message: `Invalid punchType: ${requestedType}` });
       }
-      if (isDriverSegmentPunchType(punchType) && BNC_COMPANY_IDS.has(req.user.companyId)) {
-        return res.status(400).json({ message: "Driver/Aide punch types are not available for this company." });
+      if (isDriverSegmentPunchType(requestedType)) {
+        requestedType = allowedPunchType(requestedType, await companyDriverAideEnabled(req.user.companyId));
       }
     }
 
@@ -230,7 +238,7 @@ const submitRequestPunchLog = async (req, res) => {
         description,
         estimatedDuration,
         estimatedNetHours,
-        requestedPunchType: punchType || null,
+        requestedPunchType: requestedType || null,
         status: "PENDING",
         submittedAt: new Date(),
       },

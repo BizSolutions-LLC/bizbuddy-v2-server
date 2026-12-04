@@ -402,7 +402,7 @@ async function buildShiftMatcher(user, punches, tz) {
 /**
  * Resolves the form for each punch of ONE user.
  * user: { id, companyId, departmentId }. punches: [{ id, timeIn, timeOut }].
- * Returns Map timeLogId → { form, assignedVia, shift: { id, name } | null } | null.
+ * Returns Map timeLogId → { form, assignedVia, shift: { id, name, patientId } | null } | null.
  */
 async function resolveForPunches(user, punches, tz, index = null) {
   const idx = index || (await loadAssignmentIndex(user.companyId));
@@ -416,7 +416,7 @@ async function resolveForPunches(user, punches, tz, index = null) {
 
   for (const p of punches) {
     const shift = matchShift(p);
-    const shiftInfo = shift ? { id: shift.id, name: shift.shiftName } : null;
+    const shiftInfo = shift ? { id: shift.id, name: shift.shiftName, patientId: shift.patientId ?? null } : null; // patientId: BB-158 name hint
     let hit = null;
     if (shift && idx.shift.has(shift.id)) hit = { form: idx.shift.get(shift.id), assignedVia: "shift" };
     else if (shift?.patientId && idx.patient.has(shift.patientId))

@@ -106,6 +106,9 @@ been run yet — see Open Items.
 
 ## See Also
 
+- `docs/CUTOFF_PAGE_GLOSSARY.md` — plain-language terms for the cutoff approval page (BB-121,
+  2026-11-27): statuses, actions, OT, per-company rules. Newer than this file where they differ.
+
 - `docs/CUTOFF_PERIOD_MODULE.md` — cutoff approval actions, OT configuration, leave
   auto-exclusion, known bugs.
 - `docs/TIMELOG_MODULE.md` — TimeLog computation fields, DRIVER_AIDE sync-back design, OT

@@ -24,6 +24,32 @@ Earlier sub-item (done, v2.11.3): "BB-114 System Admin Improvement", the `ttlCac
 - Check the exact Period 1 end time on the Reports tab: it is 30 days after the Oct 29 Internal-URL switch.
 - Don't deploy batch 1 before the Period 1 report is saved, or the "before" period gets mixed.
 
+## Period 1 result and Phase 0 "why" check (2026-12-02)
+Period 1 report (Oct 28 – Nov 27, `docs/871b2680-a604-4b27-88b5-f071f2175fe2.pdf`):
+- **Database:** query latency p95 is 11 ms (Baseline 269 ms). Connections peaked at 64/103 (62%).
+- **API server:** CPU p95 5.2%, memory p95 41%.
+- **Pool timeouts: 112** (rated Terrible). There were 113 server errors (5xx).
+- **Slow endpoints (p95):** approvals 9.6 s, leaves 7.7 s, timelogs 4.8 s, checklist 2.8 s, profile 2 s. The system-admin activity endpoints take 21–57 s.
+- **The report's "Upgrade the database to 1c-2g":**
+  - The suggestion comes from `capacityService.js` (~line 290), which turns any pool timeouts into an Upgrade (for CPU).
+  - So it is not evidence that the database lacks CPU. Queries are fast, and the database never ran out of connections.
+  - Decision: hold the upgrade until Period 2.
+
+**Why Phase 0.** The user asked to understand the real cause before fixing.
+- A pool timeout is time a request waits inside Node for a free Prisma connection, before any SQL runs, so Postgres can't see it.
+- Three angles:
+  - `scripts/diag-bb114-pg-stat-statements.sql` (read-only, user runs): top statements by total time, number of calls and average time, plus connections by state. It answers "which SQL costs the most" and "what runs too often". On Render it may first need `CREATE EXTENSION pg_stat_statements`; that is the user's decision.
+  - `scripts/diag-bb114-explain.sql` (SELECTs only, user runs): EXPLAIN (ANALYZE, BUFFERS) for the timelogs page / count / summary, the checklist's big counts, the leave-hours pair, notifications, and table sizes. It answers "why is this one query slow" (sequential scan, missing index).
+  - App side (user checks): whether `DATABASE_URL` sets `connection_limit` / `pool_timeout`. Optional: a temporary per-request query counter behind an env flag (not built; only if the SQL results don't explain it).
+- Already visible in the code:
+  - 12 Prisma pools (item 0).
+  - `/api/leaves` runs `calcDailyHours` once per leave, each doing 2 queries (the user with the **whole Company row**, then their UserShifts). With up to 200 leaves in parallel that is ~400 queries at once from one request.
+
+**After the results:** adjust batch 1.
+- A dominant statement or a sequential scan → add the index / `TimeLog.companyId` (raw SQL run by the user).
+- Fast SQL with huge call counts → fewer queries (the current batch 1).
+- Separately, later: stop the report treating pool timeouts as a CPU upgrade.
+
 ## What the screenshots showed (as of 2026-11-12)
 - **API server:** fine (CPU 1.3%, memory 201/512 MB). Restarts are deploys.
 - **Database:**

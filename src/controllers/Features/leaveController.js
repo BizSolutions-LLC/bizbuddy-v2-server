@@ -242,7 +242,10 @@ const submitLeaveRequest = async (req, res) => {
 
   const [policy, company] = await Promise.all([
     prisma.leavePolicy.findFirst({ where: { companyId: req.user.companyId, leaveType: type } }),
-    prisma.company.findUnique({ where: { id: req.user.companyId }, select: { timeZone: true } }),
+    prisma.company.findUnique({
+      where:  { id: req.user.companyId },
+      select: { timeZone: true, leaveNoticeEnabled: true, leaveNoticeDays: true }, // BB-160
+    }),
   ]);
   if (!policy)
     return res.status(400).json({ message: "Leave policy not found for this type." });
@@ -269,6 +272,21 @@ const submitLeaveRequest = async (req, res) => {
     return res.status(400).json({ message: "This leave type cannot be requested as unpaid." });
 
   const companyTz = company?.timeZone || "America/Los_Angeles";
+
+  // BB-160: leave notice rule — the leave must start at least N calendar days after
+  // today (company zone). Every leave type, every role; checked only when filing.
+  if (company?.leaveNoticeEnabled) {
+    const days = company.leaveNoticeDays || 14;
+    const earliest = moment.tz(companyTz).startOf("day").add(days, "days");
+    if (fromDateStr < earliest.format("YYYY-MM-DD"))
+      return res.status(400).json({
+        code:         "LEAVE_NOTICE_REQUIRED",
+        message:      `Leave must be requested at least ${days} day${days === 1 ? "" : "s"} ahead. The earliest start date is ${earliest.format("MMM D, YYYY")}.`,
+        earliestDate: earliest.format("YYYY-MM-DD"),
+        noticeDays:   days,
+      });
+  }
+
   // Store dates as noon in company timezone — prevents UTC conversion from drifting
   // the date across a day boundary for any timezone offset (UTC-12 to UTC+12).
   const startDateUTC = moment.tz(fromDateStr, companyTz).hour(12).minute(0).second(0).millisecond(0).toISOString();

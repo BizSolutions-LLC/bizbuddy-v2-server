@@ -28,7 +28,10 @@ const {
   resetApproval,
   setPunchType,
   updateFixedHoursRecord,
+  getSyncStatus,
 } = require("@controllers/Features/cutoffPeriodController");
+// BB-121 follow-up: writes on a cutoff are refused (409 SYNC_IN_PROGRESS) while it syncs.
+const { blockWhileSyncing } = require("@services/Cutoff/cutoffSyncService");
 
 // ============================================================================
 // CUTOFF PERIOD CRUD
@@ -81,6 +84,18 @@ router.post(
 );
 
 /**
+ * @route   GET /api/cutoff-periods/:id/sync/:syncId   (syncId "current" = running or latest)
+ * @desc    BB-121 follow-up: progress of a Sync job started with POST /:id/sync?async=1
+ * @access  Admin, Superadmin
+ */
+router.get(
+  "/:id/sync/:syncId",
+  authenticate,
+  authorizeRoles("admin", "superadmin"),
+  getSyncStatus
+);
+
+/**
  * @route   GET /api/cutoff-periods/:id/approvals/pending
  * @desc    Get pending approvals for a cutoff period (with schedule + break calculations)
  * @access  Admin, Supervisor, Superadmin
@@ -104,6 +119,7 @@ router.patch(
   "/:id/approvals/bulk",
   authenticate,
   authorizeRoles("admin", "supervisor", "superadmin"),
+  blockWhileSyncing,
   bulkUpdateApprovals
 );
 
@@ -118,6 +134,7 @@ router.patch(
   "/:id/ot-blocks/:otBlockId",
   authenticate,
   authorizeRoles("admin", "supervisor", "superadmin"),
+  blockWhileSyncing,
   approveOtBlock
 );
 
@@ -131,6 +148,7 @@ router.patch(
   "/:id/fixed-hours/:fixedHoursId",
   authenticate,
   authorizeRoles("admin", "supervisor", "superadmin"),
+  blockWhileSyncing,
   updateFixedHoursRecord
 );
 
@@ -144,6 +162,7 @@ router.patch(
   "/:id/approvals/:approvalId/set-punch-type",
   authenticate,
   authorizeRoles("admin", "supervisor", "superadmin"),
+  blockWhileSyncing,
   setPunchType
 );
 
@@ -159,6 +178,7 @@ router.patch(
   "/:id/approvals/:approvalId/reset",
   authenticate,
   authorizeRoles("admin", "supervisor", "superadmin"),
+  blockWhileSyncing,
   resetApproval
 );
 
@@ -173,6 +193,7 @@ router.patch(
   "/:id/approvals/:approvalId/conflict",
   authenticate,
   authorizeRoles("admin", "supervisor", "superadmin"),
+  blockWhileSyncing,
   resolveConflict
 );
 
@@ -186,6 +207,7 @@ router.patch(
   "/:id/approvals/:approvalId",
   authenticate,
   authorizeRoles("admin", "supervisor", "superadmin"),
+  blockWhileSyncing,
   updateSingleApproval
 );
 
@@ -228,6 +250,7 @@ router.patch(
   "/:id/status",
   authenticate,
   authorizeRoles("admin", "superadmin"),
+  blockWhileSyncing,
   updateCutoffStatus
 );
 
@@ -242,6 +265,7 @@ router.post(
   "/:id/reopen",
   authenticate,
   authorizeRoles("admin", "superadmin"),
+  blockWhileSyncing,
   reopenCutoffPeriod
 );
 
@@ -256,6 +280,7 @@ router.post(
   "/:id/finalize",
   authenticate,
   authorizeRoles("admin", "superadmin"),
+  blockWhileSyncing,
   finalizeCutoffPeriod
 );
 
@@ -268,6 +293,7 @@ router.delete(
   "/:id",
   authenticate,
   authorizeRoles("admin", "superadmin"),
+  blockWhileSyncing,
   deleteCutoffPeriod
 );
 

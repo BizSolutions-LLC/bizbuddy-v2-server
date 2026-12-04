@@ -75,7 +75,33 @@ async function applyTrainingHours(timeLogId, companyId) {
   });
 }
 
+// ── BB-162: Driver/Aide punch types are a company setting ─────────────────────
+// Company.driverAideEnabled (off by default, on for PadPro). Off: every new punch
+// is REGULAR (TRAINING still allowed). Past punches keep their type.
+
+/** Error code sent when an admin action asks for a Driver/Aide type while it's off. */
+const DRIVER_AIDE_OFF = "DRIVER_AIDE_OFF";
+const DRIVER_AIDE_OFF_MESSAGE = "Driver/Aide punch types are off for this company.";
+
+/** Whether the company has Driver/Aide punch types switched on. Unknown company = off. */
+async function companyDriverAideEnabled(companyId) {
+  if (!companyId) return false;
+  const { prisma } = require("@config/connection");
+  const c = await prisma.company.findUnique({ where: { id: companyId }, select: { driverAideEnabled: true } });
+  return c?.driverAideEnabled === true;
+}
+
+/** Clock-in / clock-out / punch requests: a Driver/Aide type becomes REGULAR while off. */
+function allowedPunchType(punchType, driverAideEnabled) {
+  if (!driverAideEnabled && isDriverSegmentPunchType(punchType)) return "REGULAR";
+  return punchType;
+}
+
 module.exports = {
+  DRIVER_AIDE_OFF,
+  DRIVER_AIDE_OFF_MESSAGE,
+  companyDriverAideEnabled,
+  allowedPunchType,
   VALID_PUNCH_TYPES,
   punchTypeFromReason,
   resolvePunchType,

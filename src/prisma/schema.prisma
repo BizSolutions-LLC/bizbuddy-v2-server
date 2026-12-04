@@ -723,6 +723,19 @@ model Company {
   // does not change resolveConflict's existing revert mechanics.
   leaveConflictAutoRevert Boolean @default(false)
 
+  // BB-160: leave notice rule. On: a leave can only start leaveNoticeDays calendar
+  // days after today (company zone) or later, for every leave type and every role.
+  // Checked when a leave is filed; leaves already filed are unchanged.
+  leaveNoticeEnabled Boolean @default(false)
+  leaveNoticeDays    Int     @default(14)
+
+  // BB-161: OT pre-approval rule. On: overtime must be requested (OvertimeRequest)
+  // at least otPreApprovalLeadDays calendar days before the day; cutoff OT is capped
+  // at the APPROVED requested hours and a day without one is paid up to the schedule.
+  // The after-the-fact OT request (/overtime/submit) is refused while it is on.
+  otPreApprovalEnabled  Boolean @default(false)
+  otPreApprovalLeadDays Int     @default(1)
+
   // Auto clock-out configuration
   autoClockOutWarningHours  Decimal? @default(0.5) @db.Decimal(4, 2) // hours BEFORE scheduledEnd to warn employee
   autoClockOutGraceHours    Decimal? @default(5.0) @db.Decimal(4, 2) // hours AFTER scheduledEnd to auto-close
@@ -791,6 +804,10 @@ model Company {
   // registry + an optional patient on each shift template.
   patientBillingEnabled     Boolean @default(false)
   patients                  Patient[]
+
+  // BB-162: Driver/Aide punch types (AM / PM / full day) — off by default, on for
+  // PadPro only. Off: every new punch is REGULAR (TRAINING still allowed).
+  driverAideEnabled         Boolean @default(false)
 
 }
 
@@ -1749,6 +1766,29 @@ model LeaveDay {
   // [leaveId, date] to allow exactly one paid + one unpaid row per date.
   @@unique([leaveId, date, isPaid])
   @@index([leaveId])
+}
+
+// BB-161: overtime requested AHEAD of the day (OT pre-approval rule). Raw-SQL table
+// (scripts/add-ot-pre-approval-bb161.sql); no relations on purpose (plain ids, no FK
+// constraints), like PayrollExport. status: pending | approved | rejected | cancelled.
+model OvertimeRequest {
+  id           String    @id @default(cuid())
+  companyId    String
+  userId       String
+  date         DateTime  @db.Date
+  hours        Decimal   @db.Decimal(5, 2)
+  reason       String?
+  approverId   String?
+  status       String    @default("pending")
+  decidedById  String?
+  decidedAt    DateTime? @db.Timestamptz(6)
+  decisionNote String?
+  createdAt    DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt    DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
+
+  @@index([companyId, date])
+  @@index([userId, date])
+  @@index([approverId, status])
 }
 
 model Overtime {

@@ -41,7 +41,7 @@ const { personName, markerOf } = require("@services/Locations/mapPeople");
 const {
   EmployeeMapError, MANAGER_ROLES, zoneOf, readCoords, loadSites, distanceMeters, siteState,
 } = require("@services/Locations/employeeMapService");
-const { LOW_ACCURACY_METERS } = require("@services/Locations/breadcrumbService");
+const { LOW_ACCURACY_METERS, BREADCRUMB_INTERVAL_MINUTES } = require("@services/Locations/breadcrumbService");
 const { locateStatusFor, ANSWER_WINDOW_MS } = require("@services/Locations/locateRequestService");
 
 const REFRESH_SECONDS = 60;
@@ -149,14 +149,14 @@ async function buildLiveMap(actor, query = {}) {
 
   const company = await prisma.company.findUnique({
     where: { id: actor.companyId },
-    select: { id: true, name: true, timeZone: true, breadcrumbsEnabled: true, breadcrumbIntervalMinutes: true },
+    select: { id: true, name: true, timeZone: true, breadcrumbsEnabled: true },
   });
   if (!company) throw new EmployeeMapError(404, "Company not found.");
   const tz = zoneOf(company.timeZone);
   const departmentId = query.departmentId ? String(query.departmentId) : null;
 
   const now = new Date();
-  const interval = company.breadcrumbIntervalMinutes || 5;
+  const interval = BREADCRUMB_INTERVAL_MINUTES; // BB-163: fixed every-minute collection
   const staleMs = STALE_FACTOR * interval * 60 * 1000;
 
   const [logs, sites] = await Promise.all([

@@ -14,8 +14,7 @@ const {
   createTimeLogFromRequest,
 } = require("@controllers/Features/requestPunchLogController");
 const { getLockedCutoffForDate } = require("@controllers/Features/timeLogController");
-const { VALID_PUNCH_TYPES, isDriverSegmentPunchType } = require("@utils/punchTypeUtils");
-const { BNC_COMPANY_IDS } = require("@config/companyTypes");
+const { VALID_PUNCH_TYPES, isDriverSegmentPunchType, companyDriverAideEnabled, DRIVER_AIDE_OFF_MESSAGE } = require("@utils/punchTypeUtils");
 const { parsePunchLogCsv, buildPrefilledTemplateCsv } = require("@utils/csvPunchLogParser");
 const {
   ImportError,
@@ -91,7 +90,7 @@ async function buildPunchLogTemplate({ companyId, actingUserId, actingRole, quer
     );
 
   const csv = buildPrefilledTemplateCsv({
-    isBnc: BNC_COMPANY_IDS.has(companyId),
+    driverAide: await companyDriverAideEnabled(companyId), // BB-162
     dates: range.dates,
     employees: employees.map((e) => ({ email: e.email, name: displayName(e) })),
   });
@@ -145,10 +144,10 @@ async function importPunchLogsFromCsv({ buffer, companyId, approverId, approverR
 
   const company = await prisma.company.findUnique({
     where: { id: companyId },
-    select: { timeZone: true },
+    select: { timeZone: true, driverAideEnabled: true },
   });
   const companyTimezone = company?.timeZone || "UTC";
-  const isBncCompany = BNC_COMPANY_IDS.has(companyId);
+  const driverAideEnabled = company?.driverAideEnabled === true; // BB-162
   const isScopedToTeam = approverRole === "supervisor";
   const actor = { id: approverId, departmentId: approverDepartmentId || null, scoped: isScopedToTeam };
 
@@ -221,8 +220,8 @@ async function importPunchLogsFromCsv({ buffer, companyId, approverId, approverR
       if (data.punchType && !VALID_PUNCH_TYPES.includes(data.punchType)) {
         throw new Error(`Invalid punchType: ${data.punchType}`);
       }
-      if (data.punchType && isDriverSegmentPunchType(data.punchType) && isBncCompany) {
-        throw new Error("Driver/Aide punch types are not available for this company.");
+      if (data.punchType && isDriverSegmentPunchType(data.punchType) && !driverAideEnabled) {
+        throw new Error(DRIVER_AIDE_OFF_MESSAGE); // BB-162 (was B&C only)
       }
 
       const clockIn = parseCellTime(normalizedDate, data.clockIn, companyTimezone);

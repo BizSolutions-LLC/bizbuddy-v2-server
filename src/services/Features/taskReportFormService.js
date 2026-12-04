@@ -38,6 +38,7 @@ const QUESTION_TYPES = [
   "number",
   "date",
   "time",
+  "signature", // BB-158: printed name + drawn signature (patient or representative), server time stamp
 ];
 const CHOICE_TYPES = ["single_choice", "checkboxes", "dropdown"];
 const STATUSES = ["active", "archived"];
