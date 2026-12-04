@@ -17,7 +17,7 @@ const { prisma }                         = require("@config/connection");
 const moment                             = require("moment-timezone");
 const { computeTimeLogSummary }          = require("@services/timeLogComputeService");
 const { combineDateWithTimeTz }          = require("@services/timeLogComputeUtils");
-const { StrategyError, buildExcludeNote } = require("./daycareCutoffStrategy");
+const { StrategyError, buildExcludeNote, editNote } = require("./daycareCutoffStrategy");
 const { fetchScheduleForDate }           = require("./shiftLookupUtils");
 const { recomputeOtForTimeLog,
         recomputeAllOtForCutoff }        = require("./cutoffOtService");
@@ -183,6 +183,8 @@ async function approveSingle(approvalId, {
         approvedClockOut: finalClockOut,
         scheduledHours:   fresh?.scheduledHours != null ? parseFloat(fresh.scheduledHours.toString()) : null,
         actualHours:      fresh?.netWorkedHours != null ? parseFloat(fresh.netWorkedHours.toString()) : null,
+        approvalMode:     "schedule",   // BB-121
+        approvedShiftId:  shiftId,      // BB-121: the picked shift
         ...(notes && { notes }),
       },
     });
@@ -200,6 +202,7 @@ async function approveSingle(approvalId, {
     if (!editedClockIn || !editedClockOut) {
       throw new StrategyError("editedClockIn and editedClockOut are required for edit mode.");
     }
+    const approveNote = editNote(reason, notes); // BB-121: reason required
 
     const finalClockIn  = new Date(editedClockIn);
     const finalClockOut = new Date(editedClockOut);
@@ -227,7 +230,9 @@ async function approveSingle(approvalId, {
         approvedClockOut: finalClockOut,
         scheduledHours:   fresh?.scheduledHours != null ? parseFloat(fresh.scheduledHours.toString()) : null,
         actualHours:      fresh?.netWorkedHours != null ? parseFloat(fresh.netWorkedHours.toString()) : null,
-        ...(notes && { notes }),
+        approvalMode:     "edit",       // BB-121
+        approvedShiftId:  null,
+        notes:            approveNote,
       },
     });
 
@@ -261,6 +266,8 @@ async function approveSingle(approvalId, {
       approvedClockOut: fresh?.timeOut ? new Date(fresh.timeOut) : (timeLog.timeOut ? new Date(timeLog.timeOut) : null),
       scheduledHours:   fresh?.scheduledHours != null ? parseFloat(fresh.scheduledHours.toString()) : null,
       actualHours,
+      approvalMode:     "raw",          // BB-121
+      approvedShiftId:  null,
       ...(notes && { notes }),
     },
   });
@@ -336,6 +343,8 @@ async function approveBulk(cutoffPeriodId, timeLogIds, { action, userId, company
           approvedClockOut: fresh?.timeOut ? new Date(fresh.timeOut) : (timeLog.timeOut ? new Date(timeLog.timeOut) : null),
           scheduledHours:   fresh?.scheduledHours != null ? parseFloat(fresh.scheduledHours.toString()) : null,
           actualHours,
+          approvalMode:     "raw",      // BB-121
+          approvedShiftId:  null,
           ...(notes && { notes }),
         },
       });

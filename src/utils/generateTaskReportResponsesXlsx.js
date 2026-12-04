@@ -26,9 +26,9 @@ function sheetName(name, used) {
   return candidate;
 }
 
-function questionColumn(q) {
+function questionColumn(q, tz) {
   const type = q.type === "number" ? "number" : q.type === "date" ? "date" : "text";
-  const width = q.type === "paragraph" ? 40 : q.type === "short_text" || q.type === "checkboxes" ? 28 : undefined;
+  const width = q.type === "paragraph" || q.type === "signature" ? 40 : q.type === "short_text" || q.type === "checkboxes" ? 28 : undefined;
   return {
     header: q.label || "Question",
     type,
@@ -37,7 +37,7 @@ function questionColumn(q) {
       // read the answer with the question as THIS response saw it
       const own = (r.form?.questions || []).find((x) => x.id === q.id);
       if (!own) return null; // not on the version this employee answered
-      return cellValue(own, r.answers?.[q.id]);
+      return cellValue(own, r.answers?.[q.id], tz);
     },
   };
 }
@@ -109,7 +109,7 @@ function generateTaskReportResponsesXlsx(report) {
         { header: "Status", value: (r) => r.statusLabel, width: 11 },
         { header: "Submitted at", value: (r) => r.submittedAt, type: "datetime" },
         { header: "Answered", value: (r) => `${r.answered} of ${r.questionCount}`, width: 10 },
-        ...f.questions.map(questionColumn),
+        ...f.questions.map((q) => questionColumn(q, tz)),
       ],
       rows: f.rows,
       notes: [

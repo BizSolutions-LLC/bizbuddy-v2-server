@@ -38,6 +38,14 @@ const r2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
 const num = (d) => (d == null ? 0 : parseFloat(d.toString()) || 0);
 const personName = (u) => `${u?.profile?.firstName || ""} ${u?.profile?.lastName || ""}`.trim() || u?.email || "Unknown";
 const hhmm = (t) => (t ? moment.utc(t).format("h:mm A") : "");
+// BB-165: scheduled length of a shift template (end − start; overnight adds 24 h), no lunch deduction
+const shiftDuration = (s) => {
+  if (!s?.startTime || !s?.endTime) return null;
+  const mod = (t) => { const m = moment.utc(t); return m.hours() * 60 + m.minutes(); };
+  let mins = mod(s.endTime) - mod(s.startTime);
+  if (mins <= 0) mins += 24 * 60;
+  return r2(mins / 60);
+};
 const parseList = (v) => (Array.isArray(v) ? v : String(v || "").split(",")).map((x) => String(x).trim()).filter(Boolean);
 
 async function resolveRange(actor, query, tz) {
@@ -94,7 +102,7 @@ async function buildPatientHoursReport(actor, query = {}) {
   const [patients, me] = await Promise.all([
     prisma.patient.findMany({
       where: { companyId: actor.companyId, ...(patientFilter && patientFilter !== UNASSIGNED && { id: patientFilter }) },
-      include: { shifts: { select: { shiftName: true, startTime: true, endTime: true }, orderBy: { startTime: "asc" } } },
+      include: { shifts: { select: { id: true, shiftName: true, startTime: true, endTime: true }, orderBy: { startTime: "asc" } } },
       orderBy: { patientNumber: "asc" },
     }),
     prisma.user.findUnique({
@@ -144,7 +152,7 @@ async function buildPatientHoursReport(actor, query = {}) {
   // groups: patientId | "unassigned" → employees → days
   const groups = new Map();
   const group = (key) => {
-    if (!groups.has(key)) groups.set(key, { employees: new Map(), billable: 0, notYet: 0 });
+    if (!groups.has(key)) groups.set(key, { employees: new Map(), shifts: new Map(), billable: 0, notYet: 0 });
     return groups.get(key);
   };
   const detail = [];
@@ -179,6 +187,14 @@ async function buildPatientHoursReport(actor, query = {}) {
     e.notYet = r2(e.notYet + notYet);
     g.billable = r2(g.billable + billable);
     g.notYet = r2(g.notYet + notYet);
+    if (shift?.id) {
+      // BB-165: per shift template totals
+      if (!g.shifts.has(shift.id)) g.shifts.set(shift.id, { shift, punches: 0, billable: 0, notYet: 0 });
+      const st = g.shifts.get(shift.id);
+      st.punches += 1;
+      st.billable = r2(st.billable + billable);
+      st.notYet = r2(st.notYet + notYet);
+    }
 
     detail.push({
       date: day,
@@ -186,6 +202,7 @@ async function buildPatientHoursReport(actor, query = {}) {
       employeeId: e.employeeId,
       patient: key,
       shiftName: shift ? `${shift.shiftName} (${hhmm(shift.startTime)} – ${hhmm(shift.endTime)})` : null,
+      shiftDuration: shift ? shiftDuration(shift) : null, // BB-165
       clockIn: moment(p.timeIn).tz(tz).format("YYYY-MM-DD HH:mm"),
       clockOut: moment(p.timeOut).tz(tz).format("YYYY-MM-DD HH:mm"),
       status: approved.length && !open ? "Approved" : approved.length ? "Partly approved" : "Pending",
@@ -194,6 +211,32 @@ async function buildPatientHoursReport(actor, query = {}) {
     });
   }
 
+  // BB-165: every shift template of the patient (even with no hours), then any matched
+  // shift no longer on the list, with its punches and hours in the range.
+  const shiftRowsFor = (templates, g) => {
+    const row = (s, t) => ({
+      id: s.id,
+      name: s.shiftName,
+      startTime: hhmm(s.startTime),
+      endTime: hhmm(s.endTime),
+      timeLabel: s.startTime && s.endTime ? `${hhmm(s.startTime)} – ${hhmm(s.endTime)}` : "",
+      durationHours: shiftDuration(s),
+      punches: t?.punches || 0,
+      billable: t?.billable || 0,
+      notYet: t?.notYet || 0,
+    });
+    const seen = new Set(templates.map((s) => s.id));
+    const list = templates.map((s) => [s, g?.shifts.get(s.id)]);
+    for (const [id, t] of g?.shifts || []) if (!seen.has(id)) list.push([t.shift, t]);
+    // Earliest shift first by time of day (8:00 AM before 2:00 PM), then end time, then name.
+    // Not the DB order: the stored startTime carries a date, which can differ between templates.
+    const clock = (t) => (t ? moment.utc(t).format("HH:mm") : "99:99");
+    list.sort(([a], [b]) =>
+      clock(a.startTime).localeCompare(clock(b.startTime)) ||
+      clock(a.endTime).localeCompare(clock(b.endTime)) ||
+      String(a.shiftName || "").localeCompare(String(b.shiftName || "")));
+    return list.map(([s, t]) => row(s, t));
+  };
   const sortEmployees = (g) => [...g.employees.values()].sort((a, b) => a.name.localeCompare(b.name));
   const blocks = [];
   for (const pt of patients) {
@@ -206,6 +249,7 @@ async function buildPatientHoursReport(actor, query = {}) {
       displayName: `${pt.patientNumber} – ${pt.label}`,
       status: pt.status,
       shifts: pt.shifts.map((s) => `${s.shiftName} ${hhmm(s.startTime)}–${hhmm(s.endTime)}`),
+      shiftRows: shiftRowsFor(pt.shifts, g),
       employees: g ? sortEmployees(g) : [],
       billable: g?.billable || 0,
       notYet: g?.notYet || 0,
@@ -220,6 +264,7 @@ async function buildPatientHoursReport(actor, query = {}) {
       displayName: "Unassigned (shift without a patient, or no shift)",
       status: "unassigned",
       shifts: [],
+      shiftRows: [],
       employees: sortEmployees(un),
       billable: un.billable,
       notYet: un.notYet,

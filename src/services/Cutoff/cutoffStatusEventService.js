@@ -74,11 +74,37 @@ async function historyFor(cutoffPeriodIds) {
   return out;
 }
 
+/**
+ * BB-121 follow-up: the latest finished Sync of a cutoff (action "sync" rows,
+ * written by cutoffSyncService). Returns { at, by } or null. Never throws.
+ */
+async function lastSyncFor(cutoffPeriodId) {
+  try {
+    const rows = await prisma.$queryRaw`
+      SELECT "createdAt" FROM "CutoffStatusEvent"
+      WHERE "cutoffPeriodId" = ${cutoffPeriodId} AND "action" = 'sync'
+      ORDER BY "createdAt" DESC LIMIT 1`;
+    return rows[0] ? { at: rows[0].createdAt } : null;
+  } catch (err) {
+    console.error("[BB-121] last sync unavailable:", err.message);
+    return null;
+  }
+}
+
+/** Status history for the page: sync runs are not status changes, so they're left out. */
+function statusHistoryOnly(events = []) {
+  return events.filter((e) => e.action !== "sync");
+}
+
 /** Summary fields for one cutoff's history (for list/detail responses). */
 function historySummary(events = []) {
   const reopens = events.filter((e) => e.action === "reopen");
   const last = reopens[reopens.length - 1] || null;
+  const syncs = events.filter((e) => e.action === "sync");
+  const lastSync = syncs[syncs.length - 1] || null;
   return {
+    // BB-121 follow-up: "Last synced 5:58 PM by …" (null = never synced with the new Sync)
+    lastSync: lastSync ? { at: lastSync.at, by: lastSync.by, bySupport: lastSync.bySupport, supportCode: lastSync.supportCode } : null,
     reopenCount: reopens.length,
     lastReopen: last ? { at: last.at, by: last.by, bySupport: last.bySupport, supportCode: last.supportCode, reason: last.reason } : null,
   };
@@ -142,4 +168,4 @@ function paymentDateReached(paymentDate, companyTz) {
   return ymd(paymentDate) <= today;
 }
 
-module.exports = { recordStatusEvent, historyFor, historySummary, outdatedExports, wasReopened, paymentDateReached, ymd };
+module.exports = { recordStatusEvent, historyFor, historySummary, statusHistoryOnly, lastSyncFor, outdatedExports, wasReopened, paymentDateReached, ymd };

@@ -1,6 +1,7 @@
 // src/controllers/Account/companySettingsController.js
 const { prisma }           = require("@config/connection");
 const { BNC_COMPANY_IDS }  = require("@config/companyTypes");
+const { BREADCRUMB_INTERVAL_MINUTES } = require("@services/Locations/breadcrumbService"); // BB-163
 const {
   COMPANY_CREDIT_SELECT,
   loadCreditCompany,
@@ -50,8 +51,12 @@ const SETTINGS_SELECT = {
   taskReportFaceCaptureClockIn:  true, // BB-141
   punchDeviceProofEnabled:       true, // BB-134
   breadcrumbsEnabled:            true, // BB-128 part 2
-  breadcrumbIntervalMinutes:     true, // BB-128 part 2
   patientBillingEnabled:         true, // BB-154
+  driverAideEnabled:             true, // BB-162
+  leaveNoticeEnabled:            true, // BB-160
+  leaveNoticeDays:               true, // BB-160
+  otPreApprovalEnabled:          true, // BB-161
+  otPreApprovalLeadDays:         true, // BB-161
   ...COMPANY_CREDIT_SELECT,
 };
 const CUTOFF_FIELDS = ["seedStartDate", "durationDays", "paymentOffsetDays"];
@@ -155,8 +160,12 @@ exports.getSettings = async (req, res) => {
         taskReportFaceCaptureClockIn: true, // BB-141
         punchDeviceProofEnabled:      true, // BB-134
         breadcrumbsEnabled:           true, // BB-128 part 2
-        breadcrumbIntervalMinutes:    true, // BB-128 part 2
         patientBillingEnabled:        true, // BB-154
+        driverAideEnabled:            true, // BB-162
+        leaveNoticeEnabled:           true, // BB-160
+        leaveNoticeDays:              true, // BB-160
+        otPreApprovalEnabled:         true, // BB-161
+        otPreApprovalLeadDays:        true, // BB-161
         ...COMPANY_CREDIT_SELECT,
       },
     });
@@ -183,11 +192,11 @@ exports.getSettings = async (req, res) => {
     delete formatted.companyCutoffSettings;
 
     formatted.breadcrumbsEnabled = company.breadcrumbsEnabled === true;
-    const breadcrumbInterval = company.breadcrumbIntervalMinutes;
-    formatted.breadcrumbIntervalMinutes =
-      Number.isInteger(breadcrumbInterval) && breadcrumbInterval >= 1
-        ? breadcrumbInterval
-        : 5;
+    // BB-163: fixed every-minute collection, no longer a setting. Still sent so the
+    // app (which reads it) collects every minute without a new release.
+    formatted.breadcrumbIntervalMinutes = BREADCRUMB_INTERVAL_MINUTES;
+    // BB-121 (user, 2026-12-04): only the List type ships for now; Calendar comes later.
+    formatted.cutoffPageView = "list";
 
     formatted.isBNC = BNC_COMPANY_IDS.has(company.id);
 
@@ -250,8 +259,12 @@ exports.updateSettings = async (req, res) => {
       taskReportFaceCaptureClockIn,
       punchDeviceProofEnabled,
       breadcrumbsEnabled,
-      breadcrumbIntervalMinutes,
       patientBillingEnabled, // BB-154
+      driverAideEnabled, // BB-162
+      leaveNoticeEnabled, // BB-160
+      leaveNoticeDays, // BB-160
+      otPreApprovalEnabled, // BB-161
+      otPreApprovalLeadDays, // BB-161
     } = req.body;
 
     const VALID_OT_BASES = ["daily", "weekly", "cutoff"];
@@ -261,6 +274,9 @@ exports.updateSettings = async (req, res) => {
     const VALID_CUTOFF_PAGE_VIEWS = ["list", "calendar"];
     if (cutoffPageView !== undefined && !VALID_CUTOFF_PAGE_VIEWS.includes(cutoffPageView))
       return res.status(400).json({ error: `cutoffPageView must be one of: ${VALID_CUTOFF_PAGE_VIEWS.join(", ")}` });
+    // BB-121 (user, 2026-12-04): Calendar isn't released yet; only List can be chosen.
+    if (cutoffPageView === "calendar")
+      return res.status(400).json({ code: "CUTOFF_CALENDAR_NOT_AVAILABLE", error: "The Calendar cutoff page isn't available yet. Use List." });
 
     // BB-129 phase 1: same rule — unknown documentation modes are rejected.
     const VALID_TASK_REPORT_MODES = ["freeform", "forms"];
@@ -274,12 +290,22 @@ exports.updateSettings = async (req, res) => {
     )
       return res.status(400).json({ error: "taskReportFormWindowHours must be a whole number of hours from 1 to 2160 (90 days)." });
 
-    // BB-128 part 2: breadcrumb interval, whole minutes 1–60.
+    // BB-160: leave notice rule, whole calendar days 1–365.
     if (
-      breadcrumbIntervalMinutes !== undefined &&
-      !(Number.isInteger(breadcrumbIntervalMinutes) && breadcrumbIntervalMinutes >= 1 && breadcrumbIntervalMinutes <= 60)
+      leaveNoticeDays !== undefined &&
+      !(Number.isInteger(leaveNoticeDays) && leaveNoticeDays >= 1 && leaveNoticeDays <= 365)
     )
-      return res.status(400).json({ error: "breadcrumbIntervalMinutes must be a whole number of minutes from 1 to 60." });
+      return res.status(400).json({ error: "leaveNoticeDays must be a whole number of days from 1 to 365." });
+
+    // BB-161: OT pre-approval lead time, whole calendar days 1–60.
+    if (
+      otPreApprovalLeadDays !== undefined &&
+      !(Number.isInteger(otPreApprovalLeadDays) && otPreApprovalLeadDays >= 1 && otPreApprovalLeadDays <= 60)
+    )
+      return res.status(400).json({ error: "otPreApprovalLeadDays must be a whole number of days from 1 to 60." });
+
+    // BB-163: breadcrumbIntervalMinutes is no longer a setting (fixed 1 minute);
+    // a value sent by an older client is ignored, never an error.
 
     // BB-141: face capture sub-switches. Turning documentation off (or face capture
     // off) turns the switches under it off too. Face capture only applies in custom
@@ -411,9 +437,16 @@ exports.updateSettings = async (req, res) => {
         ...(punchDeviceProofEnabled !== undefined && { punchDeviceProofEnabled: Boolean(punchDeviceProofEnabled) }),
         // ── BB-128 part 2 GPS breadcrumbs ────────────────────────────────────
         ...(breadcrumbsEnabled !== undefined && { breadcrumbsEnabled: Boolean(breadcrumbsEnabled) }),
-        ...(breadcrumbIntervalMinutes !== undefined && { breadcrumbIntervalMinutes }),
         // ── BB-154 patient billing (turning it off hides patients; nothing is deleted) ──
         ...(patientBillingEnabled !== undefined && { patientBillingEnabled: Boolean(patientBillingEnabled) }),
+        // ── BB-162 Driver/Aide punch types (off: new punches are Regular; old punches unchanged) ──
+        ...(driverAideEnabled !== undefined && { driverAideEnabled: Boolean(driverAideEnabled) }),
+        // ── BB-160 leave notice rule (new requests only; filed leaves unchanged) ──
+        ...(leaveNoticeEnabled !== undefined && { leaveNoticeEnabled: Boolean(leaveNoticeEnabled) }),
+        ...(leaveNoticeDays !== undefined && { leaveNoticeDays }),
+        // ── BB-161 OT pre-approval rule (OT only when requested ahead; cutoff capped) ──
+        ...(otPreApprovalEnabled !== undefined && { otPreApprovalEnabled: Boolean(otPreApprovalEnabled) }),
+        ...(otPreApprovalLeadDays !== undefined && { otPreApprovalLeadDays }),
         // ── BB-098 leave credits ─────────────────────────────────────────────
         ...leaveCredits.data,
         // ─────────────────────────────────────────────────────────────────────
@@ -462,6 +495,8 @@ exports.updateSettings = async (req, res) => {
       data: {
         ...updated,
         ..._formatLeaveCredits(updated),
+        breadcrumbIntervalMinutes: BREADCRUMB_INTERVAL_MINUTES, // BB-163: fixed
+        cutoffPageView: "list", // BB-121: List only for now
         cutoffSettings: cutoff
           ? {
               seedStartDate:     cutoff.seedStartDate.toISOString().slice(0, 10),

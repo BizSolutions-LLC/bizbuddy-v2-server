@@ -211,6 +211,45 @@ function matchShiftToWindow(userShifts, timeIn, timeOut, tz) {
   return windows.reduce((a, b) => b.closestDist < a.closestDist ? b : a).us;
 }
 
+// ── BB-121: a punch's shifts, read in the shift's zone ───────────────────────
+
+/**
+ * Reads the employee's non-cancelled UserShifts for the company day ±1 (UTC
+ * date range; assignedDate is @db.Date), takes the shift zone (first valid
+ * Shift.timeZone, else the company zone), and keeps the shifts whose
+ * assignedDate is the punch's calendar date in that zone.
+ *
+ * Shifts without a timeZone → same result as before (company zone, company day).
+ *
+ * @returns {{ shifts: object[], tz: string, localDateStr: string }}
+ */
+async function userShiftsForPunch(userId, timeIn, companyTz) {
+  const DAY_MS     = 24 * 60 * 60 * 1000;
+  const companyDay = moment(timeIn).tz(companyTz).format("YYYY-MM-DD");
+  const dayUtc     = new Date(`${companyDay}T00:00:00.000Z`);
+
+  const nearby = await prisma.userShift.findMany({
+    where: {
+      userId,
+      assignedDate: {
+        gte: new Date(dayUtc.getTime() - DAY_MS),
+        lte: new Date(dayUtc.getTime() + DAY_MS + DAY_MS - 1),
+      },
+      status: { not: "cancelled" },
+    },
+    include: { shift: true },
+    orderBy: { shift: { startTime: "asc" } },
+  });
+
+  const zoned = nearby.find((us) => us.shift?.timeZone && moment.tz.zone(us.shift.timeZone));
+  const tz    = zoned ? zoned.shift.timeZone : companyTz;
+  const localDateStr = moment(timeIn).tz(tz).format("YYYY-MM-DD");
+  const shifts = nearby.filter(
+    (us) => moment.utc(us.assignedDate).format("YYYY-MM-DD") === localDateStr
+  );
+  return { shifts, tz, localDateStr };
+}
+
 // ── Core computation ──────────────────────────────────────────────────────────
 
 /**
@@ -296,7 +335,8 @@ async function computeTimeLogSummary(timeLogId) {
     },
   });
 
-  const tz                       = resolveTimezone(company?.timeZone);
+  // BB-121: `tz` becomes the shift's zone below once the day's shifts are read.
+  let   tz                       = resolveTimezone(company?.timeZone);
   const gracePeriodMinutes        = company?.gracePeriodMinutes  ?? 15;
   const minimumLunchMins          = company?.minimumLunchMinutes ?? 60;
   const defaultShiftHours         = parseFloat(company?.defaultShiftHours ?? 8);
@@ -314,19 +354,15 @@ async function computeTimeLogSummary(timeLogId) {
   // A timezone-adjusted dayStart (e.g. 07:00Z for LA) would exclude the current
   // day's records and capture the next day's instead. Use a UTC date range that
   // matches the local calendar date of the punch so the comparison is stable.
-  const localDateStr = moment(timeIn).tz(tz).format("YYYY-MM-DD");
-  const dayStart     = new Date(`${localDateStr}T00:00:00.000Z`);
-  const dayEnd       = new Date(`${localDateStr}T23:59:59.999Z`);
-
-  const userShifts = await prisma.userShift.findMany({
-    where: {
-      userId:       log.userId,
-      assignedDate: { gte: dayStart, lte: dayEnd },
-      status:       { not: "cancelled" },
-    },
-    include: { shift: true },
-    orderBy: { shift: { startTime: "asc" } },
-  });
+  //
+  // BB-121: shifts are read in their own zone (Shift.timeZone), else the
+  // company zone. A Manila shift in a Los Angeles company was read in LA
+  // (e.g. "Late 476m" on an on-time punch). Read the company day ±1, take the
+  // shift zone, then keep the shifts on the punch's date in THAT zone.
+  const { shifts: userShifts, tz: shiftTz, localDateStr } =
+    await userShiftsForPunch(log.userId, timeIn, tz);
+  tz = shiftTz;
+  const dayStart = new Date(`${localDateStr}T00:00:00.000Z`);
 
   // ── 3b. ShiftSchedule fallback (non-driver only) ────────────────────────────
   // UserShift covers daily one-time assignments. Most employees are assigned via
@@ -740,19 +776,11 @@ async function resolveShiftForTimeLog(userId, timeIn, timeOut, companyTz) {
   // of UTC. Use the punch's local calendar date as a UTC date range, the same as
   // computeTimeLogSummary, so the auto-break service, the Daily Task Report and the
   // compute service all resolve the same shift.
-  const localDateStr = moment(timeIn).tz(tz).format("YYYY-MM-DD");
-  const dayStart     = new Date(`${localDateStr}T00:00:00.000Z`);
-  const dayEnd       = new Date(`${localDateStr}T23:59:59.999Z`);
-
-  const userShifts = await prisma.userShift.findMany({
-    where: {
-      userId,
-      assignedDate: { gte: dayStart, lte: dayEnd },
-      status:       { not: "cancelled" },
-    },
-    include: { shift: true },
-    orderBy: { shift: { startTime: "asc" } },
-  });
+  // BB-121: read the punch's shifts in the shift's zone (same rule as compute).
+  const { shifts: zonedShifts, tz: shiftTz, localDateStr } =
+    await userShiftsForPunch(userId, timeIn, tz);
+  const dayStart   = new Date(`${localDateStr}T00:00:00.000Z`);
+  const userShifts = zonedShifts;
 
   // ShiftSchedule fallback — only when no daily UserShift exists.
   // Employees on recurring schedules have no UserShift record; without this
@@ -804,7 +832,7 @@ async function resolveShiftForTimeLog(userId, timeIn, timeOut, companyTz) {
     }
   }
 
-  return matchShiftToWindow(userShifts, timeIn, timeOut, tz);
+  return matchShiftToWindow(userShifts, timeIn, timeOut, shiftTz);
 }
 
 // ── Segment boundary resolver ─────────────────────────────────────────────────
@@ -893,4 +921,4 @@ async function resolveDriverAideSegments(driverLogs, companyId) {
   return result;
 }
 
-module.exports = { computeTimeLogSummary, resolveShiftForTimeLog, resolveDriverAideSegments, computeTrainingHours };
+module.exports = { computeTimeLogSummary, resolveShiftForTimeLog, resolveDriverAideSegments, computeTrainingHours, lunchDeductionFor };

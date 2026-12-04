@@ -16,10 +16,18 @@ const { drawSignature } = require("@utils/generateDailyTaskReportPDF");
 
 const { THEME, mm } = L;
 
-/** Answer value → display text; null when unanswered. */
-function answerText(q, v) {
+/** Answer value → display text; null when unanswered. tz for signature time stamps (BB-158). */
+function answerText(q, v, tz) {
   if (v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0)) return null;
   switch (q.type) {
+    case "signature": {
+      if (typeof v !== "object") return String(v);
+      const who = v.signerType === "representative"
+        ? `${v.name} (representative${v.relationship ? `, ${v.relationship}` : ""})`
+        : `${v.name} (patient)`;
+      const when = v.signedAt ? moment(v.signedAt).tz(tz).format("MMM D, YYYY, h:mm:ss A z") : "";
+      return `Signed by ${who}${when ? ` · ${when}` : ""}`;
+    }
     case "checkboxes":
       return Array.isArray(v) ? v.join(", ") : String(v);
     case "yes_no":
@@ -43,7 +51,7 @@ function answerText(q, v) {
  */
 function generateTaskReportFormPDF(view) {
   try {
-    const { company, employee, response } = view;
+    const { company, employee, response, signatureImages = {} } = view;
     const tz = company.timeZone;
     const formName = response.form.name || "Questionnaire";
     const day = moment.tz(response.punchDate, "YYYY-MM-DD", tz);
@@ -97,7 +105,7 @@ function generateTaskReportFormPDF(view) {
 
     // ── Answers ──
     L.sectionTitle(w, "Answers");
-    drawAnswers(w, response.form.questions, response.answers || {});
+    drawAnswers(w, response.form.questions, response.answers || {}, { tz, images: signatureImages });
 
     // ── Submitted by ──
     drawSignature(w, employee.name, submitted ? `Submitted electronically in BizBuddy · ${submitted.format("MMM D, YYYY, h:mm:ss A z")}` : "");
@@ -108,8 +116,11 @@ function generateTaskReportFormPDF(view) {
   }
 }
 
-/** Numbered rows: bold question (* when required), answer underneath; header repeats on new pages. */
-function drawAnswers(w, questions, answers) {
+/**
+ * Numbered rows: bold question (* when required), answer underneath; header repeats on new pages.
+ * BB-158: a signature answer prints its image (from S3) above the "Signed by … · time" line.
+ */
+function drawAnswers(w, questions, answers, { tz, images = {} } = {}) {
   const { doc, left, width } = w;
   const numW = mm(8);
   const pad = mm(2);
@@ -134,14 +145,16 @@ function drawAnswers(w, questions, answers) {
   header();
   questions.forEach((q, i) => {
     const label = L.safe(`${q.label}${q.required ? " *" : ""}`);
-    const text = answerText(q, answers[q.id]);
+    const text = answerText(q, answers[q.id], tz);
     const answer = text === null ? "Not answered" : L.safe(text);
+    const img = q.type === "signature" && text !== null ? images[q.id] : null;
+    const imgH = q.type === "signature" && text !== null ? mm(20) : 0; // box even when the image is missing
 
     doc.font("Helvetica-Bold").fontSize(9);
     const labelH = doc.heightOfString(label, { width: textW });
     doc.font("Helvetica").fontSize(9);
     const answerH = doc.heightOfString(answer, { width: textW });
-    const rowH = Math.max(mm(11), labelH + answerH + mm(6));
+    const rowH = Math.max(mm(11), labelH + imgH + answerH + mm(6) + (imgH ? mm(1.5) : 0));
 
     if (w.y + rowH > w.bottom) {
       L.newPage(w);
@@ -150,7 +163,23 @@ function drawAnswers(w, questions, answers) {
     const top = w.y + mm(2.5);
     L.font(doc, "Helvetica", 8.5, THEME.muted).text(String(i + 1), left, top + 0.5, { width: numW, align: "center", lineBreak: false });
     L.font(doc, "Helvetica-Bold", 9, THEME.ink).text(label, left + numW + pad, top, { width: textW });
-    L.font(doc, "Helvetica", 9, text === null ? THEME.muted : THEME.ink).text(answer, left + numW + pad, top + labelH + mm(1.5), { width: textW });
+    let answerTop = top + labelH + mm(1.5);
+    if (imgH) {
+      const boxW = mm(70);
+      if (img) {
+        try {
+          doc.image(img, left + numW + pad, answerTop, { fit: [boxW, imgH], align: "left", valign: "center" });
+        } catch {
+          L.font(doc, "Helvetica", 8, THEME.muted).text("Signature image unavailable", left + numW + pad, answerTop + imgH / 2 - 4, { width: boxW });
+        }
+      } else {
+        L.font(doc, "Helvetica", 8, THEME.muted).text("Signature image unavailable", left + numW + pad, answerTop + imgH / 2 - 4, { width: boxW });
+      }
+      answerTop += imgH;
+      doc.moveTo(left + numW + pad, answerTop).lineTo(left + numW + pad + boxW, answerTop).lineWidth(mm(0.3)).strokeColor(THEME.ink).stroke();
+      answerTop += mm(1.5);
+    }
+    L.font(doc, "Helvetica", 9, text === null ? THEME.muted : THEME.ink).text(answer, left + numW + pad, answerTop, { width: textW });
     w.y += rowH;
     doc.moveTo(left, w.y).lineTo(left + width, w.y).lineWidth(mm(0.2)).strokeColor(THEME.rule).stroke();
   });

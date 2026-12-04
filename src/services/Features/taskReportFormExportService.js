@@ -52,9 +52,18 @@ function parseRange(query, tz) {
 }
 
 /** One answer as a spreadsheet value, read with the question as it was answered. */
-function cellValue(q, v) {
+function cellValue(q, v, tz = "America/Los_Angeles") {
   if (isEmpty(v)) return null;
   switch (q?.type) {
+    case "signature": {
+      // BB-158: the image isn't in the file; say a signature is included, by whom and when.
+      if (typeof v !== "object") return String(v);
+      const who = v.signerType === "representative"
+        ? `${v.name || "Representative"} (representative${v.relationship ? `, ${v.relationship}` : ""})`
+        : `${v.name || "Patient"} (patient)`;
+      const when = v.signedAt ? moment(v.signedAt).tz(tz).format("MM-DD-YYYY h:mm A z") : null;
+      return `Signature included: ${who}${when ? `, signed ${when}` : ""}`;
+    }
     case "checkboxes":
       return Array.isArray(v) ? v.join(", ") : String(v);
     case "yes_no":

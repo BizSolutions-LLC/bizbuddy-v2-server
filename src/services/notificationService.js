@@ -118,6 +118,10 @@ async function sendPush(message) {
  * Nothing is sent to an inactive account or an inactive company (BB-107 / BB-117).
  * @returns {Promise<object|null>} the inbox row, or null when skipped or a duplicate.
  */
+// BB-161 (user, 2026-12-04): cutoff / pay notifications stay in the in-app list but
+// are not pushed to phones for now. Remove a code here to push it again.
+const PUSH_SUSPENDED = new Set(["CUTOFF_PERIOD_LOCKED", "CUTOFF_PROCESSED", "PAYSLIP_GENERATED"]);
+
 async function createNotification({
   userId,
   companyId,
@@ -190,7 +194,7 @@ async function createNotification({
       seen: false,
     });
 
-    if (push && recipient.deviceToken) {
+    if (push && recipient.deviceToken && !PUSH_SUSPENDED.has(notificationCode)) {
       await sendPush(
         pushMessage({
           token: recipient.deviceToken,

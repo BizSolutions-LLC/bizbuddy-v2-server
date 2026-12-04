@@ -506,4 +506,4 @@ async function buildPayrollGrid(actor, query = {}, { labels = false } = {}) {
   };
 }
 
-module.exports = { buildPayrollGrid };
+module.exports = { buildPayrollGrid, leaveCode }; // leaveCode: BB-159 patient roster

@@ -83,6 +83,13 @@ app.use((req, res, next) => {
         fields: tooBig ? { message: "Keep your message under 5,000 characters." } : {},
       });
     });
+  } else if (
+    req.originalUrl.startsWith("/api/task-report-forms/me/punch/") ||
+    req.originalUrl.startsWith("/api/timelogs/time-out")
+  ) {
+    // BB-158: questionnaire answers can carry drawn signatures (base64 images,
+    // ≤ 200 KB each after decoding), more than the 100 KB default.
+    express.json({ limit: "2mb" })(req, res, next);
   } else if (req.originalUrl.startsWith("/api/schedule-import/confirm")) {
     // BB-103: the confirm body carries every preview item back (up to a few MB).
     express.json({ limit: "5mb" })(req, res, next);

@@ -4,7 +4,8 @@
 //
 //   "Summary"     — headline figures + one line per patient (billable / not billable yet).
 //   "By patient"  — one block per patient: employees × days, worked hours highlighted,
-//                   patient total; grand total at the bottom. Every active patient is
+//                   patient total; grand total at the bottom. BB-165: a Shifts table under
+//                   each patient band (every shift template: time, duration, punches, hours). Every active patient is
 //                   shown, even with no hours.
 //   "Punches"     — one row per punch with its matched shift and patient (for checking).
 
@@ -16,6 +17,65 @@ const ORANGE_TINT = "FFFDE7D3"; // patient band
 const HOURS_FILL = "FFFFF1E0";  // a day with worked hours
 const INK = "FF1F2328";
 const MUTED = "FF6B7280";
+const SUB_FILL = "FFF3F4F6";    // shifts table header
+
+// BB-165: the patient's shift templates with their punches and hours in the range.
+// Columns follow the employee grid: Shift | Duration | Time | Punches (across the date
+// columns) | Billable | Not billable yet, so the hours sit under the same headers.
+function shiftTable(ws, r, b, { first, billCol, notYetCol, lastDateCol }) {
+  const cell = (row, col, v, opts = {}) => {
+    const c = ws.getCell(row, col);
+    c.value = v;
+    c.font = { name: "Arial", size: 9, color: { argb: opts.muted ? MUTED : INK }, bold: !!opts.bold, italic: !!opts.italic };
+    c.alignment = { vertical: "middle", horizontal: opts.align || "left" };
+    if (opts.fill) fill(c, opts.fill);
+    if (opts.numFmt) c.numFmt = opts.numFmt;
+    return c;
+  };
+  const span = (row, v, opts) => {
+    if (lastDateCol > first) ws.mergeCells(row, first, row, lastDateCol);
+    return cell(row, first, v, opts);
+  };
+
+  // header
+  const h = { muted: true, bold: true, fill: SUB_FILL };
+  cell(r, 1, "Shift", h);
+  cell(r, 2, "Duration", { ...h, align: "center" });
+  cell(r, 3, "Time", h);
+  for (let col = first + 1; col <= lastDateCol; col++) fill(ws.getCell(r, col), SUB_FILL);
+  span(r, "Punches", h);
+  cell(r, billCol, "Billable", { ...h, align: "right" });
+  cell(r, notYetCol, "Not billable yet", { ...h, align: "right" });
+  ws.getRow(r).height = 16;
+  r += 1;
+
+  const tot = { punches: 0, billable: 0, notYet: 0 };
+  for (const s of b.shiftRows) {
+    const empty = !s.punches;
+    cell(r, 1, s.name, { muted: empty });
+    cell(r, 2, s.durationHours, { align: "center", numFmt: '0.00" h"', muted: empty });
+    cell(r, 3, s.timeLabel, { muted: empty });
+    span(r, empty ? "none in this period" : plural(s.punches, "punch", "punches"), { muted: empty, italic: empty });
+    cell(r, billCol, s.billable || null, { align: "right", numFmt: "0.00", bold: !empty });
+    cell(r, notYetCol, s.notYet || null, { align: "right", numFmt: "0.00" });
+    ws.getRow(r).height = 16;
+    tot.punches += s.punches;
+    tot.billable += s.billable;
+    tot.notYet += s.notYet;
+    r += 1;
+  }
+  if (b.shiftRows.length > 1) {
+    const t = { bold: true };
+    cell(r, 1, "Shifts total", t);
+    span(r, plural(tot.punches, "punch", "punches"), t);
+    cell(r, billCol, Math.round(tot.billable * 100) / 100 || null, { ...t, align: "right", numFmt: "0.00" });
+    cell(r, notYetCol, Math.round(tot.notYet * 100) / 100 || null, { ...t, align: "right", numFmt: "0.00" });
+    for (let col = 1; col <= notYetCol; col++) ws.getCell(r, col).border = { top: { style: "thin", color: { argb: "FFE5E7EB" } } };
+    ws.getRow(r).height = 16;
+    r += 1;
+  }
+  return r + 1; // spacer before the employee rows
+}
 
 function fill(cell, argb) {
   cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb } };
@@ -35,7 +95,7 @@ function byPatientSheet(book, report, subtitle) {
     lastCol,
     freezeRows: 1,
     freezeColumns: 1,
-    widths: [24, 12, 16, ...dates.map(() => 8), 11, 11],
+    widths: [24, 12, 20, ...dates.map(() => 8), 11, 11], // col 3 also holds the shift time (BB-165)
   });
 
   // Header row
@@ -61,13 +121,14 @@ function byPatientSheet(book, report, subtitle) {
     // Patient band
     ws.mergeCells(r, 1, r, lastCol);
     const band = ws.getCell(r, 1);
-    const shifts = b.shifts.length ? `     ·     Shifts: ${b.shifts.join(", ")}` : "";
-    band.value = `${b.displayName}${b.status === "inactive" ? " (inactive)" : ""}${shifts}`;
+    band.value = `${b.displayName}${b.status === "inactive" ? " (inactive)" : ""}`;
     band.font = { name: "Arial", size: 10, bold: true, color: { argb: INK } };
     band.alignment = { vertical: "middle", horizontal: "left" };
     fill(band, ORANGE_TINT);
     ws.getRow(r).height = 20;
     r += 1;
+
+    if (b.shiftRows?.length) r = shiftTable(ws, r, b, { first, billCol, notYetCol, lastDateCol: billCol - 1 });
 
     if (!b.employees.length) {
       ws.mergeCells(r, 1, r, lastCol);
@@ -148,6 +209,7 @@ function byPatientSheet(book, report, subtitle) {
     "Highlighted cells are the approved hours an employee worked for that patient on that day. Billable hours = approved hours only (the same numbers payroll uses).",
     "Not billable yet = hours still pending approval in cutoff review (or not reviewed yet). They become billable once approved. Excluded punches are not counted.",
     "The patient comes from the shift template the punch matches. A punch on a shift without a patient, or with no shift, is under Unassigned.",
+    "Shifts under each patient: every shift template linked to the patient. Duration = scheduled length (start to end, no lunch deducted); Billable / Not billable yet = the hours of the punches matched to that shift, so the shifts add up to the patient total.",
     `Dates are in ${report.company.timeZone} (the company's time zone); a punch counts on its clock-in date.`,
   ]) {
     XL.style.note(ws, r, lastCol, n);
@@ -217,6 +279,7 @@ function generatePatientHoursXlsx(report) {
       { header: "Employee ID", value: (d) => d.employeeId, width: 12 },
       { header: "Patient", value: (d) => d.patient, width: 24 },
       { header: "Shift", value: (d) => d.shiftName, width: 28 },
+      { header: "Shift duration", value: (d) => d.shiftDuration, type: "hours" },
       { header: "Clock-in", value: (d) => d.clockIn, type: "datetime" },
       { header: "Clock-out", value: (d) => d.clockOut, type: "datetime" },
       { header: "Status", value: (d) => d.status, width: 14 },

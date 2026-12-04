@@ -146,6 +146,19 @@ const submitOvertime = async (req, res) => {
         .json({ message: "timeLogId and approverId are required." });
     }
 
+    // BB-161: in PRE-approval mode, OT is requested during the day's shift
+    // (POST /api/overtime/requests); this post-approval request is refused.
+    const otRuleCompany = await prisma.company.findUnique({
+      where:  { id: req.user.companyId },
+      select: { otPreApprovalEnabled: true },
+    });
+    if (otRuleCompany?.otPreApprovalEnabled) {
+      return res.status(403).json({
+        code:    "OT_PREAPPROVAL_REQUIRED",
+        message: "Your company requires overtime to be approved first. Use \"Request OT\" during today's shift.",
+      });
+    }
+
     if (!requestedHours || parseFloat(requestedHours) <= 0) {
       return res
         .status(400)

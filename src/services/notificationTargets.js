@@ -52,6 +52,9 @@ const BY_CODE = {
   OVERTIME_REQUEST_APPROVED: ROUTES.myOvertime,
   OVERTIME_REQUEST_REJECTED: ROUTES.myOvertime,
   OVERTIME_REQUEST_SUBMITTED: ROUTES.approveOT,
+  // BB-161 pre-approval: confirmation to the employee, cancellation to the approver
+  OVERTIME_REQUEST_SENT: ROUTES.myOvertime,
+  OVERTIME_REQUEST_CANCELLED: ROUTES.approveOT,
 
   // Payroll, cutoffs
   PAYSLIP_GENERATED: ROUTES.payroll,

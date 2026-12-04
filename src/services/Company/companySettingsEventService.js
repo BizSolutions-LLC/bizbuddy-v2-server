@@ -54,6 +54,11 @@ const FIELD_LABELS = {
   punchDeviceProofEnabled:      "Punch device proof",
   breadcrumbsEnabled:           "GPS breadcrumbs",
   patientBillingEnabled:        "Patient billing",
+  driverAideEnabled:            "Driver/Aide punch types",
+  leaveNoticeEnabled:           "Leave notice rule",
+  leaveNoticeDays:              "Leave notice (days)",
+  otPreApprovalEnabled:         "OT approval: pre-approval",
+  otPreApprovalLeadDays:        "OT request lead time (days)",
   breadcrumbIntervalMinutes:    "Breadcrumb interval (min)",
   // leave credits (settings page or leave credit setup)
   leaveGrantEnabled:            "Leave grants",

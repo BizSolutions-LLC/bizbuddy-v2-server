@@ -23,6 +23,7 @@ const moment = require("moment-timezone");
 const { prisma } = require("@config/connection");
 const { HUMAN_ONLY } = require("@utils/systemAgent");
 const assignments = require("@services/Features/taskReportFormAssignmentService");
+const sig = require("@services/Features/taskReportSignatureService"); // BB-158
 
 const DEFAULT_TZ = "America/Los_Angeles";
 const MANAGER_ROLES = ["admin", "superadmin"];
@@ -58,10 +59,26 @@ async function loadCompany(companyId) {
     select: {
       id: true, name: true, timeZone: true,
       taskReportEnabled: true, taskReportMode: true, taskReportFormWindowHours: true,
+      patientBillingEnabled: true, // BB-158 patient name hint
     },
   });
   if (!company) throw err(404, "Company not found.");
   return company;
+}
+
+/**
+ * BB-158: the patient on the punch's shift (BB-154), to pre-fill a signature's
+ * printed name. Only when the form has a signature question and patient billing
+ * is on; the signer still types / confirms the name. null otherwise.
+ */
+async function patientHint(company, form, shift) {
+  if (!company.patientBillingEnabled || !shift?.patientId) return null;
+  if (!(form?.questions || []).some((q) => q.type === "signature")) return null;
+  const p = await prisma.patient.findFirst({
+    where: { id: shift.patientId, companyId: company.id },
+    select: { id: true, patientNumber: true, label: true },
+  });
+  return p ? { id: p.id, patientNumber: p.patientNumber, label: p.label } : null;
 }
 
 const windowMs = (company) => (company.taskReportFormWindowHours ?? 336) * 3600000;
@@ -96,7 +113,7 @@ const snapshotOf = (form) => ({
 const isEmpty = (v) =>
   v === undefined || v === null || (typeof v === "string" && !v.trim()) || (Array.isArray(v) && v.length === 0);
 
-function cleanAnswer(q, v, n) {
+function cleanAnswer(q, v, n, previous) {
   const fail = (msg) => {
     throw err(400, `Question ${n} ("${q.label}"): ${msg}`, "INVALID_ANSWER");
   };
@@ -133,14 +150,20 @@ function cleanAnswer(q, v, n) {
     case "time":
       if (typeof v !== "string" || !moment(v, "HH:mm", true).isValid()) fail("must be a time (HH:mm, 24-hour).");
       return v;
+    case "signature": // BB-158: checked here, stored by sig.storeSignatures before the save
+      return sig.cleanSignature(v, { previous, fail, questionNumber: n, questionLabel: q.label });
     default:
       fail("unknown question type.");
   }
   return null;
 }
 
-/** Returns { questionId: value } for the snapshot's questions; unknown ids are dropped. */
-function cleanAnswers(questions, answers, { submit }) {
+/**
+ * Returns { questionId: value } for the snapshot's questions; unknown ids are dropped.
+ * previous = the stored answers (draft re-save), so an unchanged signature is kept.
+ * New signatures come back PENDING: call sig.storeSignatures before saving.
+ */
+function cleanAnswers(questions, answers, { submit, previous = null }) {
   if (answers !== undefined && answers !== null && (typeof answers !== "object" || Array.isArray(answers)))
     throw err(400, "answers must be an object of { questionId: value }.", "INVALID_ANSWER");
   const input = answers || {};
@@ -151,7 +174,7 @@ function cleanAnswers(questions, answers, { submit }) {
       if (submit && q.required) throw err(400, `Question ${i + 1} ("${q.label}") is required.`, "REQUIRED_ANSWER");
       return;
     }
-    out[q.id] = cleanAnswer(q, v, i + 1);
+    out[q.id] = cleanAnswer(q, v, i + 1, previous?.[q.id]);
   });
   return out;
 }
@@ -169,7 +192,7 @@ function shapeResponse(r, now = new Date()) {
     punchDate: ymdOf(r.punchDate),
     status: effectiveStatus(r, now),
     form: { id: form.id ?? r.formId, name: form.name ?? null, description: form.description ?? null, questions },
-    answers: r.answers || {},
+    answers: sig.publicAnswers(r.answers), // BB-158: signature S3 keys never leave the server
     answeredCount: answeredCount(r.answers),
     questionCount: questions.length,
     assignedVia: r.assignedVia,
@@ -252,6 +275,7 @@ async function openForPunch(actor, timeLogId) {
   const r = punch.taskReportFormResponse;
   if (r) {
     const shaped = shapeResponse(r, now);
+    shaped.signatures = await sig.signatureLinks(r.answers); // BB-158
     return {
       enabled, timeZone: tz, punch: punchShape(punch),
       canEdit: enabled && shaped.status === "draft",
@@ -267,13 +291,15 @@ async function openForPunch(actor, timeLogId) {
   const hit = (await assignments.resolveForPunches(user, [punch], tz)).get(punch.id);
   if (!hit) throw err(404, "There is no questionnaire for this punch.", "NO_FORM");
   const closesAt = new Date(punch.timeOut.getTime() + windowMs(company));
+  const form = snapshotOf(hit.form);
   return {
     enabled, timeZone: tz, punch: punchShape(punch),
     canEdit: now <= closesAt,
     response: null,
-    form: snapshotOf(hit.form),
+    form,
     shiftName: hit.shift?.name ?? null,
     assignedVia: hit.assignedVia,
+    patient: await patientHint(company, form, hit.shift), // BB-158
     closesAt,
   };
 }
@@ -307,11 +333,19 @@ async function saveForPunch(actor, timeLogId, body = {}) {
     if (existing.status === "submitted") throw err(409, "This questionnaire is already submitted and locked.", "RESPONSE_LOCKED");
     if (new Date(existing.closesAt) < now) throw err(409, "The time to answer this questionnaire has passed.", "RESPONSE_CLOSED");
     const questions = Array.isArray(existing.form?.questions) ? existing.form.questions : [];
-    const answers = cleanAnswers(questions, answersInput, { submit });
-    const updated = await prisma.taskReportFormResponse.update({
-      where: { id: existing.id },
-      data: { answers, ...(submit && { status: "submitted", submittedAt: now }) },
-    });
+    const answers = cleanAnswers(questions, answersInput, { submit, previous: existing.answers });
+    const uploaded = await sig.storeSignatures(answers, { companyId: actor.companyId, makeError: err, now });
+    let updated;
+    try {
+      updated = await prisma.taskReportFormResponse.update({
+        where: { id: existing.id },
+        data: { answers, ...(submit && { status: "submitted", submittedAt: now }) },
+      });
+    } catch (e) {
+      sig.discard(uploaded);
+      throw e;
+    }
+    sig.discard(sig.replacedKeys(questions, existing.answers, answers)); // re-signed or cleared draft
     return shapeResponse(updated, now);
   }
 
@@ -323,6 +357,7 @@ async function saveForPunch(actor, timeLogId, body = {}) {
 
   const form = snapshotOf(hit.form);
   const answers = cleanAnswers(form.questions, answersInput, { submit });
+  const uploaded = await sig.storeSignatures(answers, { companyId: actor.companyId, makeError: err, now });
   try {
     const created = await prisma.taskReportFormResponse.create({
       data: {
@@ -343,6 +378,7 @@ async function saveForPunch(actor, timeLogId, body = {}) {
     });
     return shapeResponse(created, now);
   } catch (e) {
+    sig.discard(uploaded);
     // Two saves raced (double click / two devices): the other one created it first.
     if (e?.code === "P2002") throw err(409, "This questionnaire was just saved elsewhere. Reload and try again.", "RESPONSE_CONFLICT");
     throw e;
@@ -385,6 +421,11 @@ async function supervisorCanSee(actor, user) {
 
 /** GET /responses/:id — owner sees any status; supervisors/admins only submitted or incomplete, in scope. */
 async function getOne(actor, id) {
+  return (await loadOne(actor, id)).view;
+}
+
+/** getOne's view + the stored answers (with signature keys, server use only). */
+async function loadOne(actor, id) {
   const company = await loadCompany(actor.companyId);
   const tz = zoneOf(company);
   const r = await prisma.taskReportFormResponse.findUnique({
@@ -411,8 +452,9 @@ async function getOne(actor, id) {
     if (shaped.status === "draft") throw notFound;
     if (!(await supervisorCanSee(actor, r.user))) throw notFound;
   }
-  return {
+  const view = {
     ...shaped,
+    signatures: await sig.signatureLinks(r.answers), // BB-158: { questionId: { url, expiresAt } }
     timeZone: tz,
     isOwner,
     canEdit: isOwner && formsOn(company) && shaped.status === "draft",
@@ -425,11 +467,12 @@ async function getOne(actor, id) {
       department: r.user.department?.name ?? null,
     },
   };
+  return { view, answers: r.answers || {} };
 }
 
 /** For the PDF: same access as getOne, and the questionnaire must be submitted. */
 async function loadForPdf(actor, id) {
-  const view = await getOne(actor, id);
+  const { view, answers } = await loadOne(actor, id);
   if (view.status !== "submitted")
     throw err(409, "Only a submitted questionnaire has a PDF.", "NOT_SUBMITTED");
   const company = await loadCompany(actor.companyId);
@@ -437,6 +480,7 @@ async function loadForPdf(actor, id) {
     company: { id: company.id, name: company.name, timeZone: view.timeZone },
     employee: view.employee,
     response: view,
+    signatureImages: await sig.signatureImages(answers), // BB-158: { questionId: Buffer }
   };
 }
 
@@ -544,19 +588,23 @@ async function openForActivePunch(actor) {
   const tz = zoneOf(company);
   const hit = (await assignments.resolveForPunches(user, [punch], tz)).get(punch.id);
   if (!hit) return { required: false, timeLogId: punch.id };
+  const form = snapshotOf(hit.form);
   return {
     required: true,
     timeLogId: punch.id,
     assignedVia: hit.assignedVia,
     shift: hit.shift ? { id: hit.shift.id, name: hit.shift.name } : null,
-    form: snapshotOf(hit.form),
+    form,
+    patient: await patientHint(company, form, hit.shift), // BB-158: pre-fill the signer's name
   };
 }
 
 /**
  * Decide whether this clock-out must include a submitted questionnaire.
- * Returns { apply: false } or { apply: true, response }. Throws on invalid input.
- * Does not write.
+ * Returns { apply: false } or { apply: true, response, signatureKeys }. Throws on
+ * invalid input. Writes nothing to the database; BB-158: signatures are uploaded
+ * to S3 here (after every check passed) and their keys returned, so the caller
+ * can discard them (sig.discard) if the punch write fails.
  */
 async function prepareClockOutTaskReport(actor, activeLog, { answersRaw }) {
   const company = await loadCompany(actor.companyId);
@@ -574,8 +622,10 @@ async function prepareClockOutTaskReport(actor, activeLog, { answersRaw }) {
   const form = snapshotOf(hit.form);
   const cleaned = cleanAnswers(form.questions, answers, { submit: true });
   const now = new Date();
+  const signatureKeys = await sig.storeSignatures(cleaned, { companyId: actor.companyId, makeError: err, now });
   return {
     apply: true,
+    signatureKeys,
     response: {
       companyId: actor.companyId,
       userId: actor.id,
