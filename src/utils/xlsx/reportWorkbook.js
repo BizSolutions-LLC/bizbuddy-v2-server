@@ -24,6 +24,7 @@
 const fs = require("fs");
 const path = require("path");
 const ExcelJS = require("exceljs");
+const JSZip = require("jszip");
 
 const ASSETS = path.join(__dirname, "..", "..", "assets");
 const LOGO = path.join(ASSETS, "bizbuddy-logo-report.png");
@@ -198,7 +199,32 @@ function addTableSheet(book, { name, title, subtitle, columns, rows, totals, not
 
 /** Writes the workbook. @returns {Promise<Buffer>} */
 async function finish(book) {
-  return Buffer.from(await book.wb.xlsx.writeBuffer());
+  return fixSheetElementOrder(Buffer.from(await book.wb.xlsx.writeBuffer()));
+}
+
+// BB-167: ExcelJS 4.4 writes a sheet's <legacyDrawing> (cell notes) at the very end
+// of the sheet XML, after <picture> (our watermark background). The file format
+// wants legacyDrawing BEFORE picture; Microsoft Excel rejects the sheet ("We found a
+// problem with some content…") and recovers it empty, while Numbers doesn't mind.
+// Move each <legacyDrawing …/> back in front of <picture …/>. Sheets without both are
+// left byte-for-byte as they were.
+async function fixSheetElementOrder(buffer) {
+  const zip = await JSZip.loadAsync(buffer);
+  const sheets = Object.keys(zip.files).filter((f) => /^xl\/worksheets\/sheet\d+\.xml$/.test(f));
+  let changed = false;
+  for (const name of sheets) {
+    const xml = await zip.file(name).async("string");
+    const picture = xml.search(/<picture\b/);
+    const legacy = xml.match(/<legacyDrawing\b[^>]*\/>/g);
+    if (picture < 0 || !legacy) continue;
+    if (xml.search(/<legacyDrawing\b/) < picture) continue; // already in order
+    const without = xml.replace(/<legacyDrawing\b[^>]*\/>/g, "");
+    const at = without.search(/<picture\b/);
+    zip.file(name, without.slice(0, at) + legacy.join("") + without.slice(at));
+    changed = true;
+  }
+  if (!changed) return buffer;
+  return zip.generateAsync({ type: "nodebuffer", compression: "DEFLATE" });
 }
 
 

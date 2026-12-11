@@ -1,6 +1,6 @@
 {
   "name": "server",
-  "version": "2.12.0",
+  "version": "2.12.1",
   "main": "src/server.js",
   "type": "commonjs",
   "scripts": {
@@ -45,6 +45,7 @@
     "handlebars": "^4.7.8",
     "helmet": "^8.1.0",
     "jsonwebtoken": "^9.0.2",
+    "jszip": "^3.10.2",
     "module-alias": "^2.2.3",
     "moment-timezone": "^0.6.0",
     "morgan": "^1.10.1",

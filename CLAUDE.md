@@ -80,12 +80,15 @@ To avoid PR conflicts, every fix (workflow 1) and module (workflow 2) starts fro
 
 Architecture, stack, routes, and module conventions are documented separately in `docs/CLAUDE.md`. This file is about *how we work*; that one is about *what the system is*.
 
-## Current state (as of 2026-12-04)
+## Current state (as of 2026-12-11)
 
 Release history lives in `docs/changelog-v*.md` (per-ticket details of everything already pushed). This section holds only the next push and what is still open. Long per-ticket notes for tickets pushed up to v2.11.29: CLAUDE.md in git history (commit a630b50).
 
-**Latest push: 2026-12-04, v2.12.0** on branch `release/v2.12.0` (from `origin/master` after PR #145), `docs/changelog-v2.12.0.md`: BB-121 (List type only), BB-158, BB-159, BB-160, BB-161, BB-162, BB-163, BB-164 (workbook only), BB-165, BB-166 (doc). Previous: v2.11.29 (2026-12-01, BB-154/155/157).
+**Latest push: 2026-12-11, v2.12.1** on branch `release/v2.12.1` (from `origin/master` after PR #146), `docs/changelog-v2.12.1.md`: BB-167. Previous: v2.12.0 (2026-12-04, BB-121/158–166, details below).
 LOCAL AND PRODUCTION SHARE ONE DATABASE (user, 2026-11-28): local testing writes live data; columns added by SQL must stay in `schema.prisma` on every push. Uncommitted on purpose: `scripts/add-*.sql` (deleted locally once run), `scripts/check-bizsolutions-subscription-plan.js`, `.env.example` (unchecked), `docs/BB-164-sandata-evv-*.md` (internal, local only). Remote: `master`, `fix/clock-in-out-notifs` (mobile dev, unmerged), tag `backup/master-2025-09-07` (keep).
+
+### Pushed in v2.12.1 (2026-12-11)
+- **BB-167** (Payroll Grid Excel opened empty in Microsoft Excel, fine in Numbers): COMPLETE (user tested 2026-12-11). ExcelJS 4.4 writes `<legacyDrawing>` (cell notes, BB-150 leave labels) after `<picture>` (watermark); Excel enforces the order. `fixSheetElementOrder` in `utils/xlsx/reportWorkbook.js` `finish()` moves it back; `jszip` is now a direct dependency. Any template report with cell notes must go through `XL.finish`. Google Sheets integration declined as a fix (module-sized, PHI to Google without a BAA). No schema, client or mobile change.
 
 ### Pushed in v2.12.0 (2026-12-04)
 Every schema change below is ALREADY in the DB (user ran the SQL; scripts deleted 2026-12-04): BB-121 `TimeLogApproval.approvalMode` + `approvedShiftId`; BB-160 `Company.leaveNoticeEnabled` + `leaveNoticeDays`; BB-161 `Company.otPreApprovalEnabled` + `otPreApprovalLeadDays` (unused) + table `OvertimeRequest`; BB-162 `Company.driverAideEnabled`.
@@ -102,6 +105,7 @@ Every schema change below is ALREADY in the DB (user ran the SQL; scripts delete
 - **Mobile:** one consolidated hand-over `docs/mobile-update-2026-12-04-handover.md` (Part 1 new: BB-163, BB-158, BB-162 regular-only when off, BB-128 Locate now, BB-124/151 checks, BB-160, BB-161; Part 2 still open from BB-143: BB-141, BB-134, BB-129, checks; questions A–H). Not sent yet.
 
 ### Still open (not in this push)
+- **Security Monitor IPs (no label):** "Request flood" warning for 172.68.175.122 (a Cloudflare address). Likely `trust proxy 1` sees Cloudflare instead of the user if the API is behind Cloudflare (affects rate limits, BB-137 login IPs, BB-134 proof). Not built; user to confirm whether the API domain goes through Cloudflare, then read `CF-Connecting-IP` from Cloudflare ranges.
 - **BB-164** Sandata EVV integration: on hold (see above). Next: inquiry to Sandata/DHCS, HIPAA/BAA groundwork (Render + AWS coverage), then phase 1.
 - **BB-114** (API endpoint improvement): OPEN, do not close. Plan of record `docs/BB-114-endpoint-plan.md` (read it first on resume). Phase 0 diag SQL (`scripts/diag-bb114-*.sql`) for the user to run; batch 1 planned, no code yet.
 - **BB-161 follow-ups:** cap gaps listed above; mobile approver screen (question C6).
