@@ -149,7 +149,9 @@ function generatePayrollGridXlsx(grid) {
           LABEL_LOOK[label.kind === "leave" && !label.paid ? "unpaid" : label.kind] || LABEL_LOOK.off;
         c.font = { ...c.font, bold, italic, color: { argb: color } };
         c.alignment = { vertical: "middle", horizontal: "center" };
-        if (label.note) c.note = label.note; // hover: leave type, hours, paid, shift + times
+        // hover: leave type, hours, paid, shift + times. BB-167: notes + the watermark
+        // need XL.finish's element-order fix, or Microsoft Excel opens the sheet empty.
+        if (label.note) c.note = label.note;
         weekendTint(c);
       };
       if (day?.label) {
