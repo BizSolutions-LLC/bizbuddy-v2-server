@@ -17,7 +17,9 @@
 // (scripts/archive-and-export-payroll-2026-07-08-to-21.js).
 
 const { prisma } = require("@config/connection");
-const { splitFixedHours } = require("@services/Cutoff/fixedHoursService");
+const { splitFixedHours, getOffDayTimeLogIds } = require("@services/Cutoff/fixedHoursService");
+const { trainingCountsTowardOt } = require("@config/companyTypes"); // BB-171
+const { grantsFor } = require("@services/Features/holidayService");
 
 const DRIVER_SEGMENT_TYPES = ["driver_am", "driver_pm"];
 const DRIVER_AIDE_PUNCH_TYPES = ["DRIVER_AIDE", "DRIVER_AIDE_AM", "DRIVER_AIDE_PM"];
@@ -78,7 +80,16 @@ async function generatePayrollExportForCutoffPeriod(cutoffPeriod) {
     include: { user: { include: { profile: true } } },
   });
 
-  console.log(`[BB-066] source rows found — approvals=${approvals.length} otBlocks=${otBlocks.length} leaveDays=${leaveDays.length} fixedHours=${fixedHoursRows.length}`);
+  // ── 3c. BB-169 applied Holiday Leave in the period, this department's people ──
+  const hlUsers = await prisma.user.findMany({
+    where:  { companyId, ...(departmentId ? { departmentId } : {}) },
+    select: { id: true, employeeId: true, email: true, profile: true },
+  });
+  const hlUserById = new Map(hlUsers.map((u) => [u.id, u]));
+  const hlGrants = (await grantsFor(companyId, { userIds: hlUsers.map((u) => u.id), from: periodStartStr, to: periodEndStr }))
+    .filter((g) => hlUserById.has(g.userId));
+
+  console.log(`[BB-066] source rows found — approvals=${approvals.length} otBlocks=${otBlocks.length} leaveDays=${leaveDays.length} fixedHours=${fixedHoursRows.length} holidayLeave=${hlGrants.length}`);
 
   // ── 4. Per-employee aggregation — same classification as the original
   // one-time archive script ──
@@ -90,7 +101,7 @@ async function generatePayrollExportForCutoffPeriod(cutoffPeriod) {
         userId:       user.id,
         employeeId:   user.employeeId || null,
         employeeName: profile ? `${profile.firstName || ""} ${profile.lastName || ""}`.trim() : user.email,
-        regular: 0, ot: 0, driver: 0, training: 0, pto: 0,
+        regular: 0, ot: 0, driver: 0, training: 0, pto: 0, hl: 0,
       });
     }
     return byUser.get(user.id);
@@ -125,16 +136,37 @@ async function generatePayrollExportForCutoffPeriod(cutoffPeriod) {
     getBucket(ld.leave.User).pto += n(ld.hours);
   }
 
+  // BB-169: Holiday Leave, paid whether or not they worked (worked hours stay in regular).
+  for (const g of hlGrants) {
+    getBucket(hlUserById.get(g.userId)).hl += g.hours;
+  }
+
   // BB-089: fixed hours include paid leave — regular is whatever's left after
   // leave; punches/driver/training are ignored even if some were approved.
+  // BB-169: Holiday Leave is inside the fixed rate too, so it comes out of regular.
   // OT is kept: for these users the approved OT block is off-day work only
   // (cutoffOtService), paid on top of the flat hours.
+  // BB-171 (PadPro): day-off training isn't OT — it's paid on top, under Training. If the
+  // approved OT block still contains it (computed before BB-171), only the part not
+  // already in OT is added, so it's never paid twice.
+  const fixedTraining = new Map(); // userId -> hours
+  if (fixedHoursRows.length && !trainingCountsTowardOt(companyId)) {
+    const ids     = new Set(fixedHoursRows.map((fh) => fh.userId));
+    const offDays = await getOffDayTimeLogIds(cutoffPeriod, [...ids]);
+    for (const userId of ids) {
+      const offDay   = approvals.filter((a) => a.timeLog.userId === userId && offDays.has(a.timeLogId));
+      const all      = offDay.reduce((t, a) => t + n(a.actualHours), 0);
+      const training = offDay.reduce((t, a) => t + (a.timeLog.punchType === "TRAINING" ? n(a.actualHours) : 0), 0);
+      const paidAsOt = byUser.get(userId)?.ot || 0;
+      fixedTraining.set(userId, Math.min(training, Math.max(0, all - paidAsOt)));
+    }
+  }
   for (const fh of fixedHoursRows) {
     const b = getBucket(fh.user);
-    const { regularHours } = splitFixedHours(fh.hours, b.pto);
+    const { regularHours } = splitFixedHours(fh.hours, b.pto + b.hl);
     b.regular  = regularHours;
     b.driver   = 0;
-    b.training = 0;
+    b.training = fixedTraining.get(fh.userId) || 0;
   }
 
   // ── 5. Replace only this department's PayrollExport rows for the period —
@@ -152,11 +184,11 @@ async function generatePayrollExportForCutoffPeriod(cutoffPeriod) {
     await prisma.$executeRaw`
       INSERT INTO "PayrollExport" (
         "periodStart", "periodEnd", "companyId", "departmentId", "userId", "employeeId", "employeeName",
-        "regularHours", "otHours", "driverHours", "trainingHours", "ptoHours"
+        "regularHours", "otHours", "driverHours", "trainingHours", "ptoHours", "hlHours"
       ) VALUES (
         ${periodStartStr}::date, ${periodEndStr}::date, ${companyId}, ${departmentId}, ${b.userId}, ${b.employeeId}, ${b.employeeName},
         ${b.regular.toFixed(2)}::numeric, ${b.ot.toFixed(2)}::numeric, ${b.driver.toFixed(2)}::numeric,
-        ${b.training.toFixed(2)}::numeric, ${b.pto.toFixed(2)}::numeric
+        ${b.training.toFixed(2)}::numeric, ${b.pto.toFixed(2)}::numeric, ${b.hl.toFixed(2)}::numeric
       )
     `;
   }
@@ -164,7 +196,7 @@ async function generatePayrollExportForCutoffPeriod(cutoffPeriod) {
   // ── 6. Reassemble the full company+period JSON from every department's
   // current PayrollExport rows — not just the one that just locked ──
   const allRows = await prisma.$queryRaw`
-    SELECT "userId", "employeeId", "employeeName", "regularHours", "otHours", "driverHours", "trainingHours", "ptoHours"
+    SELECT "userId", "employeeId", "employeeName", "regularHours", "otHours", "driverHours", "trainingHours", "ptoHours", "hlHours"
     FROM "PayrollExport"
     WHERE "companyId" = ${companyId}
       AND "periodStart" = ${periodStartStr}::date
@@ -180,6 +212,7 @@ async function generatePayrollExportForCutoffPeriod(cutoffPeriod) {
     DriverHours:   n(r.driverHours),
     TrainingHours: n(r.trainingHours),
     PTO:           n(r.ptoHours),
+    HLHours:       n(r.hlHours), // BB-169 Holiday Leave
   }));
 
   const fullPayload = {

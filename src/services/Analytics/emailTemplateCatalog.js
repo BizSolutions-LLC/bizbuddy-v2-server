@@ -17,6 +17,7 @@ const { sendEmail } = require("@services/emailService");
 const { buildWelcomeEmail } = require("@emails/welcomeEmail");
 const { links } = require("@emails/renderEmail");
 const { sendContactEmail } = require("@services/Public/contactFormService");
+const { sendFeedbackEmail } = require("@services/Analytics/feedbackAdminService"); // BB-112
 
 const COMPANY = "BizBuddy Demo Co.";
 
@@ -196,6 +197,20 @@ const TEMPLATES = [
           teamSize: "25",
           message: "Hi, we'd like a quote for 25 people across two sites.\nCan someone call us this week?\n\nThanks,\nJane",
         },
+        { to: [to] },
+      );
+    },
+  },
+  {
+    key: "FEEDBACK_RECEIVED",
+    label: "In-app feedback received (team inbox)",
+    from: "no-reply",
+    usedBy: "Send Feedback in the app (BB-112)",
+    send: async (to) => {
+      await sendFeedbackEmail(
+        { id: "sample", logNumber: 1234, category: "bug", title: "Cutoff page: hours don't match the List",
+          page: "/dashboard/company/cutoff", createdAt: new Date() },
+        { companyName: COMPANY, senderName: "Jane Admin", senderRole: "admin", viaBBuddy: false },
         { to: [to] },
       );
     },

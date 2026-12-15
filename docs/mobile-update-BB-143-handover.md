@@ -218,7 +218,7 @@ Same URL, old fields kept, values corrected:
 - leave and holidays don't count as absent;
 - OT = approved OT.
 
-If the app shows these numbers, they may differ from before. That's expected. Details: `docs/client-update-BB-133.md` section 1.
+If the app shows these numbers, they may differ from before. That's expected. Details: `docs/changelog-v2.11.16.md`.
 
 ---
 

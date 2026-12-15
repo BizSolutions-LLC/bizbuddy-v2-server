@@ -5,7 +5,7 @@
 // time zone, range clamped to today, grace, overnight shifts, leave/holidays,
 // approved OT). New fields per the BB-133 contract; old field names are kept
 // with corrected values until the client switches (see
-// docs/client-update-BB-133.md).
+// docs/changelog-v2.11.16.md).
 
 const moment = require("moment-timezone");
 const { prisma } = require("@config/connection");

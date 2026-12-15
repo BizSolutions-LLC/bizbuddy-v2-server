@@ -26,15 +26,19 @@ const { resolveDriverAideSegments, computeTimeLogSummary } = require("@services/
 const { applyAutoBreaks } = require("@services/autoBreakService");
 const { findShiftForPunch } = require("@services/Cutoff/shiftLookupUtils");
 const { startSync, getJob: getSyncJob, currentJob: currentSyncJob, publicJob: publicSyncJob } = require("@services/Cutoff/cutoffSyncService");
-const { BNC_COMPANY_IDS } = require("@config/companyTypes");
+const { BNC_COMPANY_IDS, trainingCountsTowardOt } = require("@config/companyTypes");
+const { graceRulesFor } = require("@utils/graceRules"); // BB-121
 const daycareCutoffStrategy                        = require("@services/Cutoff/daycareCutoffStrategy");
 const { syncApprovedSegmentsToTimeLog, syncApprovedRegularToTimeLog } = daycareCutoffStrategy;
 const bncCutoffStrategy                            = require("@services/Cutoff/bncCutoffStrategy");
 const { recomputeAllOtForCutoff, recomputeOtForTimeLog } = require("@services/Cutoff/cutoffOtService");
 const { combineDateTime } = require("@services/Cutoff/shiftLookupUtils");
 const { calcDailyHours } = require("@utils/leaveUtils");
+const { keptLeaveTimeForDay } = require("@services/Cutoff/leaveConflictCredit"); // BB-168
+const { approvedLeaveWindows, leaveTouches, workedPart } = require("@services/Leave/partialLeaveService"); // BB-168
 const { DRIVER_SEGMENT_MAP, isDriverSegmentPunchType } = require("@utils/punchTypeUtils");
 const { generatePayrollExportForCutoffPeriod } = require("@services/Payroll/payrollExportService");
+const { grantsFor: holidayLeaveGrantsFor } = require("@services/Features/holidayService"); // BB-169
 const {
   recordStatusEvent, historyFor, historySummary, statusHistoryOnly, outdatedExports, wasReopened, paymentDateReached, ymd: cutoffYmd,
 } = require("@services/Cutoff/cutoffStatusEventService");
@@ -1150,7 +1154,7 @@ const getCutoffApprovals = async (req, res) => {
     // EOD calculation before any other company-dependent logic runs.
     const company = await prisma.company.findUnique({
       where: { id: companyId },
-      select: { gracePeriodMinutes: true, timeZone: true, otBasis: true, dailyOtThresholdHours: true, cutoffOtThresholdHours: true, leaveConflictAutoRevert: true },
+      select: { gracePeriodMinutes: true, earlyClockOutGraceMinutes: true, timeZone: true, otBasis: true, dailyOtThresholdHours: true, cutoffOtThresholdHours: true, leaveConflictAutoRevert: true },
     });
     const gracePeriodMinutes     = company?.gracePeriodMinutes ?? 15;
     const companyTimezone        = company?.timeZone || "America/Los_Angeles";
@@ -1406,6 +1410,35 @@ const getCutoffApprovals = async (req, res) => {
       return null;
     }
 
+    // BB-168 (Intelligent Leave Request): a leave day that only charges the part of the
+    // shift NOT punched isn't a conflict — punch and leave are both paid. It is one only
+    // while the day's leave hours still exceed the shift time left after the punches
+    // (e.g. a whole-day leave filed earlier, then part of the day worked). Which side
+    // wins then follows the company setting / the approver (shorten or revert).
+    const partialLeaveDays = new Map(); // `${leaveId}_${date}` -> kept { hours, label }
+    {
+      const pairs = new Map();
+      for (const d of leaveContextDraft) {
+        if (d.approvedLeave) pairs.set(`${d.approvedLeave.id}_${d.punchDate}`, d);
+      }
+      if (pairs.size) {
+        const storedRows = await prisma.leaveDay.findMany({
+          where:  { leaveId: { in: [...new Set([...pairs.values()].map((d) => d.approvedLeave.id))] }, revertedAt: null },
+          select: { leaveId: true, date: true, hours: true },
+        });
+        const stored = new Map();
+        for (const r of storedRows) {
+          const k = `${r.leaveId}_${r.date.toISOString().slice(0, 10)}`;
+          stored.set(k, (stored.get(k) || 0) + Number(r.hours));
+        }
+        await Promise.all([...pairs.entries()].map(async ([k, d]) => {
+          if (!stored.has(k)) return; // legacy leave without day rows: date rule as before
+          const kept = await keptLeaveTimeForDay(d.approvedLeave, d.punchDate).catch(() => null);
+          if (kept && kept.hours > 0.009 && stored.get(k) <= kept.hours + 0.009) partialLeaveDays.set(k, kept);
+        }));
+      }
+    }
+
     const withLeaveContext = leaveContextDraft.map(({ approval, timeIn, userId, punchDate, approvedLeave, pendingLeave }) => {
       let hasLeaveConflict = !!approvedLeave;
       if (hasLeaveConflict && approvedLeave.excludedShiftIds?.length > 0) {
@@ -1414,6 +1447,9 @@ const getCutoffApprovals = async (req, res) => {
           hasLeaveConflict = false; // punch is on the shift the employee excluded from leave — expected work, not a conflict
         }
       }
+      // BB-168: the leave covers only the time not worked — no conflict.
+      const partialKept = approvedLeave ? partialLeaveDays.get(`${approvedLeave.id}_${punchDate}`) : null;
+      if (partialKept) hasLeaveConflict = false;
 
       return {
         ...approval,
@@ -1425,6 +1461,8 @@ const getCutoffApprovals = async (req, res) => {
               id:                approvedLeave.id,
               leaveType:         resolveLeaveType(approvedLeave.leaveType),
               status:            "approved",
+              // BB-168: set when the leave covers only part of this day's shift
+              partOfDay:         partialKept ? { window: partialKept.label, hours: partialKept.hours } : null,
               isPaid:            approvedLeave.isPaid,
               actualPaidHours:   approvedLeave.actualPaidHours,
               actualUnpaidHours: approvedLeave.actualUnpaidHours,
@@ -1460,7 +1498,11 @@ const getCutoffApprovals = async (req, res) => {
           });
           a.status = "approved";
           a.hasLeaveConflict = false;
-          if (a.leaveRecord && result?.data?.leaveReverted) {
+          if (a.leaveRecord && result?.data?.leaveShortened) {
+            // BB-168: the leave day was shortened to the time not worked — still leave.
+            const punchDate = moment.tz(a.timeLog.timeIn, companyTimezone).format("YYYY-MM-DD");
+            partialLeaveDays.set(`${a.leaveRecord.id}_${punchDate}`, { hours: result.data.keptHours, label: null });
+          } else if (a.leaveRecord && result?.data?.leaveReverted) {
             const punchDate = moment.tz(a.timeLog.timeIn, companyTimezone).format("YYYY-MM-DD");
             revertedLeaveDates.add(`${a.leaveRecord.id}_${punchDate}`);
             if (result.data.leaveStatus === "reverted") {
@@ -1525,6 +1567,7 @@ const getCutoffApprovals = async (req, res) => {
           const dailyHours = await calcDailyHours(leave.userId, startStr, endStr, {
             excludeShiftIds: Array.isArray(leave.excludedShiftIds) ? leave.excludedShiftIds : [],
             includeWeekends: leave.includeWeekends !== false,
+            minusPunches:    true, // BB-168: the shift time not worked
           }).catch(() => []);
           const hoursByDate = new Map(dailyHours.map((d) => [d.date, d.hours]));
 
@@ -1538,7 +1581,10 @@ const getCutoffApprovals = async (req, res) => {
             // BB-116: compare calendar-date strings — independent of server timezone.
             const inCutoff = dateStr >= periodStartStr && dateStr <= periodEndStr;
             // BB-125: a reverted day isn't leave any more.
-            if (inCutoff && !punchUserDates.has(key) && !revertedLeaveDates.has(`${leave.id}_${dateStr}`)) {
+            // BB-168: a day with a punch still gets its leave row when the leave covers
+            // only the part of the shift not worked (punch + leave both paid).
+            const partOfDay = partialLeaveDays.get(`${leave.id}_${dateStr}`) || null;
+            if (inCutoff && (!punchUserDates.has(key) || partOfDay) && !revertedLeaveDates.has(`${leave.id}_${dateStr}`)) {
               // Legacy fallback: leaves approved before LeaveDay existed have no rows here —
               // fall back to leave.isPaid deciding full scheduled hours vs. 0, so we don't
               // silently zero out pre-existing paid leave.
@@ -1553,6 +1599,7 @@ const getCutoffApprovals = async (req, res) => {
                 leaveDate: dateStr,
                 hours:     hoursByDate.get(dateStr) ?? null,
                 payableHours,
+                partOfDay: partOfDay ? { window: partOfDay.label, hours: partOfDay.hours } : null, // BB-168
                 leave: {
                   ...leave,
                   leaveType: resolveLeaveType(leave.leaveType),
@@ -1614,16 +1661,31 @@ const getCutoffApprovals = async (req, res) => {
         (byUserDate[key] ||= []).push(us);
       });
 
+      // A shift's real window on a date, in the shift's zone (end after start:
+      // an end at or before the start means it crosses midnight).
+      const windowOf = (shape, dateStr, zone) => {
+        const start = moment.tz(`${dateStr} ${shape.startTime}`, "YYYY-MM-DD HH:mm", zone);
+        let   end   = moment.tz(`${dateStr} ${shape.endTime}`, "YYYY-MM-DD HH:mm", zone);
+        if (!end.isAfter(start)) end = end.add(1, "day");
+        return { startMs: start.valueOf(), endMs: end.valueOf(), dateStr, instance: `${shape.id}:${dateStr}` };
+      };
+      const windowsByRow = new Map(); // approval row → [{ shape, startMs, endMs, instance }]
+
       const fallbackCache = new Map(); // "userId|companyDay" → shaped[] (recurring schedule)
       for (const a of withLeaveContext) {
         const timeIn     = a.timeLog.timeIn;
         const companyDay = moment.tz(timeIn, companyTimezone);
         const list = [];
+        const windows = [];
         for (const offset of [-1, 0, 1]) {
           const dateStr = companyDay.clone().add(offset, "day").format("YYYY-MM-DD");
           for (const us of byUserDate[`${a.timeLog.userId}:${dateStr}`] ?? []) {
             if (moment(timeIn).tz(zoneOf(us.shift)).format("YYYY-MM-DD") !== dateStr) continue;
-            if (!list.some((x) => x.id === us.shift.id)) list.push(shaped(us.shift));
+            if (!list.some((x) => x.id === us.shift.id)) {
+              const shape = shaped(us.shift);
+              list.push(shape);
+              windows.push({ shape, ...windowOf(shape, dateStr, zoneOf(us.shift)) });
+            }
           }
         }
         if (!list.length && !BNC_COMPANY_IDS.has(companyId)) {
@@ -1633,11 +1695,104 @@ const getCutoffApprovals = async (req, res) => {
               userId: a.timeLog.userId, timeIn, timeOut: a.timeLog.timeOut,
               departmentId: a.timeLog.user?.departmentId, companyId, companyTz: companyTimezone,
             }).catch(() => null);
-            fallbackCache.set(key, pick?.userShift?.shift ? [shaped(pick.userShift.shift)] : []);
+            fallbackCache.set(key, pick?.userShift?.shift ? [pick.userShift.shift] : []);
           }
-          list.push(...fallbackCache.get(key));
+          for (const sh of fallbackCache.get(key)) {
+            const shape = shaped(sh);
+            list.push(shape);
+            const zone = zoneOf(sh);
+            windows.push({ shape, ...windowOf(shape, moment(timeIn).tz(zone).format("YYYY-MM-DD"), zone) });
+          }
         }
-        a.availableShifts = list;
+        windows.sort((x, y) => x.startMs - y.startMs); // earliest shift first in the picker
+        a.availableShifts = windows.map((w) => w.shape);
+        windowsByRow.set(a, windows);
+      }
+
+      // BB-168: on a shift / segment partly on approved leave, Scheduled pays only the
+      // worked part. Sent so the client's preview shows what the approval will store:
+      // onLeave = null (normal) | { workedStart, workedEnd, workedHours } (0h = not worked).
+      const leaveWindowCache = new Map(); // "userId|date" → Promise<windows>
+      const leaveWindowsOn = (userId, dateStr) => {
+        const key = `${userId}|${dateStr}`;
+        if (!leaveWindowCache.has(key)) leaveWindowCache.set(key, approvedLeaveWindows(userId, dateStr).catch(() => []));
+        return leaveWindowCache.get(key);
+      };
+      const onLeaveInfo = async (a, dateStr, start, end) => {
+        if (!leaveTouches(await leaveWindowsOn(a.timeLog.userId, dateStr), start, end)) return null;
+        const w = workedPart(a.timeLog.timeIn, a.timeLog.timeOut, start, end);
+        return {
+          workedStart: w?.start ?? null,
+          workedEnd:   w?.end   ?? null,
+          workedHours: w ? +((w.end - w.start) / 3600000).toFixed(2) : 0,
+        };
+      };
+      await Promise.all(withLeaveContext.filter((a) => a.leaveRecord).map(async (a) => {
+        for (const w of windowsByRow.get(a)) {
+          w.shape.onLeave = await onLeaveInfo(a, w.dateStr, new Date(w.startMs), new Date(w.endMs));
+        }
+        if (a.segmentStart && a.segmentEnd) {
+          a.segmentOnLeave = await onLeaveInfo(
+            a, moment(a.segmentStart).tz(companyTimezone).format("YYYY-MM-DD"), a.segmentStart, a.segmentEnd
+          );
+        }
+      }));
+
+      // BB-121 (user, 2026-12-14): suggestedShift = the shift this punch most likely
+      // belongs to, a visual hint next to the picker. It never approves anything:
+      // Scheduled on a multi-shift day still needs shiftId (SHIFT_REQUIRED).
+      //   - the shift the punch overlaps most, in the shift's zone;
+      //   - one shift per punch, and each shift goes to at most one punch of the
+      //     employee (most overlap wins), so 7:29 AM–5:38 PM and 5:58 PM–1:58 AM
+      //     don't both get the day shift. A shift already approved against on a
+      //     punch (approvedShiftId) stays with that punch;
+      //   - null when no shift is plotted, nothing overlaps, or the punch is open.
+      // Driver/Aide segments of one punch share its suggestion.
+      const rowsByUser = new Map();
+      for (const a of withLeaveContext) {
+        a.suggestedShift = null;
+        if (!rowsByUser.has(a.timeLog.userId)) rowsByUser.set(a.timeLog.userId, []);
+        rowsByUser.get(a.timeLog.userId).push(a);
+      }
+      for (const rows of rowsByUser.values()) {
+        const takenInstances = new Set();
+        const decidedPunch   = new Map(); // timeLogId → window (already approved against)
+        for (const a of rows) {
+          if (!a.approvedShiftId || decidedPunch.has(a.timeLogId)) continue;
+          const w = windowsByRow.get(a).find((x) => x.shape.id === a.approvedShiftId);
+          if (w) { decidedPunch.set(a.timeLogId, { w, overlapMs: null }); takenInstances.add(w.instance); }
+        }
+
+        const pairs = [];
+        const seenPunch = new Set();
+        for (const a of rows) {
+          if (seenPunch.has(a.timeLogId) || decidedPunch.has(a.timeLogId)) continue;
+          seenPunch.add(a.timeLogId);
+          if (!a.timeLog.timeOut) continue; // open punch: no suggestion
+          const inMs  = new Date(a.timeLog.timeIn).getTime();
+          const outMs = new Date(a.timeLog.timeOut).getTime();
+          for (const w of windowsByRow.get(a)) {
+            const overlapMs = Math.min(outMs, w.endMs) - Math.max(inMs, w.startMs);
+            if (overlapMs > 0) pairs.push({ timeLogId: a.timeLogId, w, overlapMs });
+          }
+        }
+        pairs.sort((x, y) => y.overlapMs - x.overlapMs);
+        const chosen = new Map(decidedPunch);
+        for (const p of pairs) {
+          if (chosen.has(p.timeLogId) || takenInstances.has(p.w.instance)) continue;
+          chosen.set(p.timeLogId, p);
+          takenInstances.add(p.w.instance);
+        }
+
+        for (const a of rows) {
+          const c = chosen.get(a.timeLogId);
+          if (!c) continue;
+          a.suggestedShift = {
+            ...c.w.shape,
+            overlapMinutes: c.overlapMs == null ? null : Math.round(c.overlapMs / 60000),
+            basis:          c.overlapMs == null ? "approved" : "overlap",
+          };
+        }
       }
     }
 
@@ -1685,7 +1840,7 @@ const getCutoffApprovals = async (req, res) => {
 
         // Group: byUser[userId][dateStr]{ otHours, trainingHours }
         // Training hours stay on their own rows (isTraining: true) so the UI can label
-        // them, and — BB-149 — they now COUNT toward the OT total below, mirroring
+        // them, and — BB-149 — they COUNT toward the OT total below (not for PadPro: BB-171), mirroring
         // computeOtForCutoffBasis. See docs/TIMEKEEPING_GLOSSARY.md.
         const byUser = {};
         for (const r of breakdownRecords) {
@@ -1737,18 +1892,28 @@ const getCutoffApprovals = async (req, res) => {
             : buildDays(userDates);
 
           // BB-149: totalHours includes training rows — mirrors computeOtForCutoffBasis.
-          const totalHours = parseFloat(
-            days.reduce((s, d) => s + d.hours, 0).toFixed(2)
-          );
+          // BB-171: PadPro's don't count (paid under TR). A block computed before that rule
+          // (processed cutoffs, or an open one not synced yet) still has them in its
+          // otHours, so it keeps the old breakdown: the page shows what the block pays.
+          const blockThreshold = fixedHoursUserIds.has(block.userId) ? 0 : otThreshold;
+          const trainingHours  = days.reduce((s, d) => s + (d.isTraining ? d.hours : 0), 0);
+          const allHours       = days.reduce((s, d) => s + d.hours, 0);
+          const matchesBlock   = (h) => Math.abs(Math.max(0, h - blockThreshold) - Number(block.otHours)) < 0.011;
+          const countTraining  = trainingCountsTowardOt(companyId)
+            || (trainingHours > 0 && matchesBlock(allHours) && !matchesBlock(allHours - trainingHours));
+          const totalHours = parseFloat((countTraining ? allHours : allHours - trainingHours).toFixed(2));
 
           return {
             ...block,
             isFixedHoursEmployee: fixedHoursUserIds.has(block.userId),
             breakdown: {
-              days,
+              // BB-171: training that doesn't count isn't listed, so the rows add up to the
+              // total and the client needs no change. Its hours are in trainingHours.
+              days:          countTraining ? days : days.filter((d) => !d.isTraining),
               totalHours,
-              threshold: fixedHoursUserIds.has(block.userId) ? 0 : otThreshold,
-              otHours:   parseFloat(Math.max(0, totalHours - (fixedHoursUserIds.has(block.userId) ? 0 : otThreshold)).toFixed(2)),
+              trainingHours: parseFloat(trainingHours.toFixed(2)),
+              threshold:     blockThreshold,
+              otHours:       parseFloat(Math.max(0, totalHours - blockThreshold).toFixed(2)),
             },
           };
         });
@@ -1757,6 +1922,19 @@ const getCutoffApprovals = async (req, res) => {
 
     // BB-089: flat-hours rows (already approved, editable) for fixed-hours employees.
     const fixedHours = await getFixedHoursForCutoff(cutoffPeriod);
+
+    // BB-169: applied Holiday Leave in the period for this cutoff's people. A day listed
+    // here is paid HL (worked or not) and is never shown as absent.
+    const hlFrom = moment.utc(cutoffPeriod.periodStart).format("YYYY-MM-DD");
+    const hlTo = moment.utc(cutoffPeriod.periodEnd).format("YYYY-MM-DD");
+    let holidayLeave = await holidayLeaveGrantsFor(companyId, { from: hlFrom, to: hlTo });
+    if (holidayLeave.length && cutoffPeriod.departmentId) {
+      const inDept = new Set((await prisma.user.findMany({
+        where:  { id: { in: [...new Set(holidayLeave.map((g) => g.userId))] }, departmentId: cutoffPeriod.departmentId },
+        select: { id: true },
+      })).map((u) => u.id));
+      holidayLeave = holidayLeave.filter((g) => inDept.has(g.userId));
+    }
 
     // BB-161: OT pre-approval rule — the rule and the period's OT requests (pending +
     // approved), so the page can show "OT request pending" and approve it in place.
@@ -1772,9 +1950,12 @@ const getCutoffApprovals = async (req, res) => {
       leaves:                standaloneLeaves,
       otBlocks,
       fixedHours,
+      holidayLeave,    // BB-169: [{ userId, date, hours, holidayId, holidayName }]
       otPreApproval,   // BB-161
       otRequests,      // BB-161
       gracePeriodMinutes,
+      // BB-121: the grace Raw applies, 0 = off (utils/graceRules.js), for the button preview.
+      graceRules: (({ lateGraceMinutes, earlyOutGraceMinutes }) => ({ lateGraceMinutes, earlyOutGraceMinutes }))(graceRulesFor(company)),
       companyTimezone,
       otBasis,
       dailyOtThresholdHours,
@@ -2068,10 +2249,6 @@ const getCutoffSummary = async (req, res) => {
   }
 };
 
-/**
- * PATCH /api/cutoff-periods/:id/ot-blocks/:otBlockId
- * Approve or exclude a computed OT block.
- */
 const resetApproval = async (req, res) => {
   try {
     const { id: cutoffPeriodId, approvalId } = req.params;
@@ -2157,6 +2334,10 @@ const resetApproval = async (req, res) => {
   }
 };
 
+/**
+ * PATCH /api/cutoff-periods/:id/ot-blocks/:otBlockId
+ * Approve or exclude a computed OT block, or reset a decided one to pending (BB-121).
+ */
 const approveOtBlock = async (req, res) => {
   try {
     const { id, otBlockId } = req.params;
@@ -2164,8 +2345,10 @@ const approveOtBlock = async (req, res) => {
     const userId    = req.user.id;
     const companyId = req.user.companyId;
 
-    if (!["approve", "exclude"].includes(action)) {
-      return res.status(400).json({ message: "Action must be 'approve' or 'exclude'." });
+    // BB-121 (user, 2026-12-14): "reset" sends a decided block back to pending,
+    // like Reset on a punch. Open periods only (checked below).
+    if (!["approve", "exclude", "reset"].includes(action)) {
+      return res.status(400).json({ message: "Action must be 'approve', 'exclude' or 'reset'." });
     }
 
     const cutoffPeriod = await findCutoffForCompany(id, companyId);
@@ -2182,8 +2365,20 @@ const approveOtBlock = async (req, res) => {
     if (!block || block.cutoffPeriodId !== id) {
       return res.status(404).json({ message: "OT block not found in this cutoff period." });
     }
+    if (action === "reset") {
+      if (block.status === "pending") {
+        return res.status(400).json({ message: "This OT block is already pending.", code: "OT_BLOCK_ALREADY_PENDING" });
+      }
+      const reset = await prisma.cutoffOtBlock.update({
+        where: { id: otBlockId },
+        data:  { status: "pending", approvedBy: null, approvedAt: null, notes: null },
+      });
+      console.log(`[🔄 OT Block] reset (was ${block.status}) — ${otBlockId} by ${userId}`);
+      return res.status(200).json({ message: "OT block reset to pending.", data: reset });
+    }
+
     if (block.status !== "pending") {
-      return res.status(400).json({ message: `Cannot modify an already ${block.status} OT block.` });
+      return res.status(400).json({ message: `Cannot modify an already ${block.status} OT block. Reset it first.` });
     }
 
     const updated = await prisma.cutoffOtBlock.update({
@@ -2215,12 +2410,13 @@ const approveOtBlock = async (req, res) => {
  * BB-089. Overrides one fixed-hours employee's flat hours for this cutoff
  * (e.g. hired partway through). Open cutoffs only.
  *
- * Body: { hours: number, notes?: string }
+ * Body: { hours: number, notes?: string } — a manual override (no longer recalculated)
+ *    or { auto: true } — BB-170: back to the calculated hours (flat − absent rostered days)
  */
 const updateFixedHoursRecord = async (req, res) => {
   try {
     const { id, fixedHoursId } = req.params;
-    const { hours, notes } = req.body;
+    const { hours, notes, auto } = req.body;
     const companyId = req.user.companyId;
     const userId    = req.user.id;
 
@@ -2229,7 +2425,7 @@ const updateFixedHoursRecord = async (req, res) => {
       return res.status(404).json({ message: "Cutoff period not found." });
     }
 
-    const result = await updateFixedHours(cutoffPeriod, fixedHoursId, { hours, notes, userId });
+    const result = await updateFixedHours(cutoffPeriod, fixedHoursId, { hours, notes, userId, auto: auto === true });
     return res.status(result.status).json({ message: result.message, ...(result.data && { data: result.data }) });
   } catch (error) {
     console.error("❌ updateFixedHoursRecord:", error);

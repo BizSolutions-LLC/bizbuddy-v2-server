@@ -563,6 +563,8 @@ model User {
   locationBreadcrumbs      LocationBreadcrumb[]
   punchFacePhotos          PunchFacePhoto[]         // BB-141
   loginEvents              LoginEvent[]             // BB-137
+  holidayLeaveTargets      HolidayLeaveTarget[]     // BB-169
+  holidayLeaveGrants       HolidayLeaveGrant[]      // BB-169
 
   @@unique([companyId, email])
   @@index([companyId, status])
@@ -839,6 +841,9 @@ model Feedback {
   browser          String?
   os               String?
   device           String?
+  // BB-112: optional screenshot (S3 email-archive bucket, feedback-screenshots/…, deleted after 90 days)
+  screenshotKey    String?
+  screenshotMeta   Json?     // { width, height, bytes, originalBytes, capturedAt, source, storedAt }
   createdAt        DateTime  @default(now()) @db.Timestamptz(6)
   updatedAt        DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
 
@@ -886,6 +891,7 @@ model Department {
   requestLogs             RequestLog[]
   cutoffPeriods           CutoffPeriod[]
   cutoffSettings          DepartmentCutoffSettings[]
+  holidayLeaveTargets     HolidayLeaveTarget[]     // BB-169
 
   @@index([companyId])
   @@index([companyId, supervisorId])
@@ -1544,6 +1550,7 @@ model PayrollExport {
   driverHours   Decimal  @default(0) @db.Decimal(8, 2)
   trainingHours Decimal  @default(0) @db.Decimal(8, 2)
   ptoHours      Decimal  @default(0) @db.Decimal(8, 2)
+  hlHours       Decimal  @default(0) @db.Decimal(8, 2) // BB-169 Holiday Leave
   generatedAt   DateTime @default(now()) @db.Timestamptz(6)
 
   @@index([userId], map: "PayrollExport_userId_idx")
@@ -1706,6 +1713,43 @@ model Holiday {
   updatedAt   DateTime     @default(now()) @updatedAt @db.Timestamptz(6)
   type        HolidayType?
   company     Company      @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  // BB-169: Identified Holiday Leave. On = the recipients (leaveTargets) are paid their
+  // rostered hours that day; off = an ordinary day. leaveGrants = what Apply saved.
+  isHolidayLeave Boolean              @default(false)
+  appliedAt      DateTime?            @db.Timestamptz(6)
+  appliedById    String?
+  leaveTargets   HolidayLeaveTarget[]
+  leaveGrants    HolidayLeaveGrant[]
+}
+
+// BB-169: who a Holiday Leave applies to. One row = a department OR an employee.
+model HolidayLeaveTarget {
+  id           String      @id @default(cuid())
+  holidayId    String
+  departmentId String?
+  userId       String?
+  createdAt    DateTime    @default(now()) @db.Timestamptz(6)
+  holiday      Holiday     @relation(fields: [holidayId], references: [id], onDelete: Cascade)
+  department   Department? @relation(fields: [departmentId], references: [id], onDelete: Cascade)
+  user         User?       @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([holidayId])
+}
+
+// BB-169: one recipient of an applied Holiday Leave, with their rostered hours that day.
+model HolidayLeaveGrant {
+  id        String   @id @default(cuid())
+  holidayId String
+  userId    String
+  date      DateTime @db.Date
+  hours     Decimal  @db.Decimal(6, 2)
+  createdAt DateTime @default(now()) @db.Timestamptz(6)
+  holiday   Holiday  @relation(fields: [holidayId], references: [id], onDelete: Cascade)
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([holidayId, userId])
+  @@index([userId, date])
 }
 
 model Leave {
@@ -1758,6 +1802,10 @@ model LeaveDay {
   // hours were returned to the balance and it no longer counts as leave anywhere.
   revertedAt        DateTime? @db.Timestamptz(6)
   revertedTimeLogId String?
+  // BB-168: set when a punch was honored and the day shortened to the shift time not
+  // worked — originalHours = the hours before, trimmedAt = when.
+  originalHours     Decimal?  @db.Decimal(6, 2)
+  trimmedAt         DateTime? @db.Timestamptz(6)
   leave     Leave    @relation(fields: [leaveId], references: [id], onDelete: Cascade)
 
   // BB-045: a day where the balance runs out partway through now splits into
@@ -1935,6 +1983,24 @@ model SystemAdmin {
   createdAt         DateTime  @default(now()) @db.Timestamptz(6)
   updatedAt         DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
   requestLogs       RequestLog[]
+}
+
+// BB-112 (user, 2026-12-14): who gets the "Feedback received" team email, edited
+// on the System Admin Feedback page (email field + Save, any system admin).
+// One row per address; `events` leaves room for other team emails; name = email.
+// Plain ids, no FK constraints. Raw-SQL table:
+// scripts/add-system-notification-recipients-bb112.sql. email is lower-case.
+model SystemNotificationRecipient {
+  id                     String    @id @default(cuid())
+  email                  String    @unique
+  name                   String
+  events                 String[]  @default([])
+  active                 Boolean   @default(true)
+  note                   String?
+  createdBySystemAdminId String?
+  updatedBySystemAdminId String?
+  createdAt              DateTime  @default(now()) @db.Timestamptz(6)
+  updatedAt              DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
 }
 
 // BB-110: a BizBuddy support staff member who signs in through the shared

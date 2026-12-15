@@ -18,42 +18,54 @@ const moment                             = require("moment-timezone");
 const { computeTimeLogSummary }          = require("@services/timeLogComputeService");
 const { combineDateWithTimeTz }          = require("@services/timeLogComputeUtils");
 const { StrategyError, buildExcludeNote, editNote } = require("./daycareCutoffStrategy");
-const { fetchScheduleForDate }           = require("./shiftLookupUtils");
+const { findShiftForPunch }              = require("./shiftLookupUtils");
+const { isOnPartLeave, workedPart }      = require("@services/Leave/partialLeaveService"); // BB-168
+const { GRACE_SELECT, graceRulesFor, rawGraceCredit } = require("@utils/graceRules"); // BB-121
 const { recomputeOtForTimeLog,
         recomputeAllOtForCutoff }        = require("./cutoffOtService");
 const { revertLeaveForPunch, honorPunchResult } = require("./leaveConflictCredit");
 
 // ── Raw-mode grace credit ──────────────────────────────────────────────────────
-// Raw approval preserves the actual punch (TimeLog.timeIn/timeOut untouched), but
-// if the punch falls within the company's grace period of the day's assigned
-// shift start, the worked-hours figure should still credit from the scheduled
-// start — mirroring the DayCare raw-approval behavior. netWorkedHours (from
-// computeBnC) reflects the true elapsed punch time with zero grace credit, so
-// this returns the extra hours to add back on top of it.
-async function computeGraceCreditHours(timeLog, companyId) {
+// Raw approval preserves the actual punch (TimeLog.timeIn/timeOut untouched); the
+// grace the punch earns is added on top of netWorkedHours (computeBnC, no grace):
+//   - late clock-in within gracePeriodMinutes → counted from the shift start;
+//   - early clock-out within earlyClockOutGraceMinutes → counted to the shift end.
+// Each is off when its company setting is 0 (utils/graceRules.js, same as DayCare).
+//
+// BB-121 (user, 2026-12-14): measured against the punch's OWN shift. It used to take
+// the day's first UserShift (fetchScheduleForDate → findFirst), so on a two-shift day
+// the evening punch could be compared to the morning start and lose its grace.
+// Now: the shift picked in the UI (shiftId) when sent, else the shift the punch
+// overlaps most, read in the shift's zone (findShiftForPunch, as DayCare does).
+async function computeGraceCreditHours(timeLog, companyId, shiftId = null) {
   const company = await prisma.company.findUnique({
     where:  { id: companyId },
-    select: { gracePeriodMinutes: true, timeZone: true },
+    select: { ...GRACE_SELECT, timeZone: true },
   });
-  const gracePeriodMinutes = company?.gracePeriodMinutes ?? 15;
-  const graceMs            = (gracePeriodMinutes * 60 + 59) * 1000;
-  const companyTz          = company?.timeZone || "America/Los_Angeles";
+  const rules     = graceRulesFor(company);
+  if (!rules.lateGraceMs && !rules.earlyOutGraceMs) return 0;
+  const companyTz = company?.timeZone || "America/Los_Angeles";
 
-  const timeInDate          = new Date(timeLog.timeIn);
-  const localDateStr        = moment.tz(timeInDate, companyTz).format("YYYY-MM-DD");
-  const dateOnlyForSchedule = moment.tz(timeInDate, companyTz).startOf("day").toDate();
+  const pick = await findShiftForPunch({
+    userId: timeLog.userId, timeIn: timeLog.timeIn, timeOut: timeLog.timeOut,
+    departmentId: timeLog.user?.departmentId, companyId, companyTz, shiftId: shiftId || null,
+  });
+  // A picked shift that isn't on the punch's day: fall back to the best match.
+  const shift = pick || (shiftId ? await findShiftForPunch({
+    userId: timeLog.userId, timeIn: timeLog.timeIn, timeOut: timeLog.timeOut,
+    departmentId: timeLog.user?.departmentId, companyId, companyTz,
+  }) : null);
+  if (!shift) return 0;
+  // BB-168: approved leave already pays the late / early minutes of this shift.
+  if (await isOnPartLeave({
+    userId: timeLog.userId, dateStr: shift.dateStr, start: shift.scheduledStart, end: shift.scheduledEnd,
+  })) return 0;
 
-  const userShift = await fetchScheduleForDate(
-    timeLog.userId, dateOnlyForSchedule, timeLog.user?.departmentId, companyId, localDateStr
-  );
-  if (!userShift?.shift) return 0;
-
-  const startTime        = userShift.customStartTime || userShift.shift.startTime;
-  const tz               = userShift.shift.timeZone  || companyTz;
-  const scheduledClockIn = combineDateWithTimeTz(timeInDate, startTime, tz);
-
-  const lateMs = timeInDate.getTime() - scheduledClockIn.getTime();
-  return (lateMs > 0 && lateMs <= graceMs) ? lateMs / 3600000 : 0;
+  const { lateCreditMs, earlyOutCreditMs } = rawGraceCredit({
+    timeIn: timeLog.timeIn, timeOut: timeLog.timeOut,
+    scheduledStart: shift.scheduledStart, scheduledEnd: shift.scheduledEnd, rules,
+  });
+  return (lateCreditMs + earlyOutCreditMs) / 3600000;
 }
 
 // ── Approval include ──────────────────────────────────────────────────────────
@@ -133,10 +145,9 @@ async function approveSingle(approvalId, {
 
     const company = await prisma.company.findUnique({
       where:  { id: companyId },
-      select: { gracePeriodMinutes: true, timeZone: true },
+      select: { ...GRACE_SELECT, timeZone: true },
     });
-    const gracePeriodMinutes = company?.gracePeriodMinutes ?? 15;
-    const graceMs            = (gracePeriodMinutes * 60 + 59) * 1000;
+    const graceMs            = graceRulesFor(company).lateGraceMs; // BB-121: 0 = off
     const companyTz          = company?.timeZone || "America/Los_Angeles";
     const tz                 = shift.timeZone || companyTz;
 
@@ -158,6 +169,22 @@ async function approveSingle(approvalId, {
     let finalClockOut = timeLog.timeOut ? new Date(timeLog.timeOut) : scheduledClockOut;
     if (finalClockOut > scheduledClockOut) {
       finalClockOut = scheduledClockOut;
+    }
+
+    // BB-168: approved leave pays the rest of this shift → only the worked part, no grace.
+    if (await isOnPartLeave({
+      userId: timeLog.userId, dateStr: moment(timeInDate).tz(tz).format("YYYY-MM-DD"),
+      start: scheduledClockIn, end: scheduledClockOut,
+    })) {
+      const worked = workedPart(timeLog.timeIn, timeLog.timeOut, scheduledClockIn, scheduledClockOut);
+      if (!worked) {
+        throw new StrategyError(
+          "This shift is already paid by approved leave and wasn't worked. Pick the shift that was worked, or use Raw.",
+          409, "SHIFT_ON_LEAVE"
+        );
+      }
+      finalClockIn  = worked.start;
+      finalClockOut = worked.end;
     }
 
     await prisma.timeLog.update({
@@ -251,7 +278,8 @@ async function approveSingle(approvalId, {
   });
 
   const fresh       = await recomputeAndRead(timeLog.id);
-  const creditHours = await computeGraceCreditHours(timeLog, companyId);
+  // BB-121: grace against the shift picked in the UI, else the punch's best match.
+  const creditHours = await computeGraceCreditHours(timeLog, companyId, shiftId);
   const actualHours = fresh?.netWorkedHours != null
     ? parseFloat((parseFloat(fresh.netWorkedHours.toString()) + creditHours).toFixed(2))
     : null;

@@ -23,6 +23,7 @@
 const { prisma } = require("@config/connection");
 const moment     = require("moment-timezone");
 const { getOffDayTimeLogIds } = require("@services/Cutoff/fixedHoursService");
+const { trainingCountsTowardOt } = require("@config/companyTypes");
 
 // BB-089: null when the user isn't on fixed hours in this cutoff, otherwise
 // the Set of their off-day TimeLog ids.
@@ -171,7 +172,9 @@ async function computeOtForCutoffBasis(cutoffPeriodId, userId, companyId) {
   // BB-149: Training COUNTS toward the OT basis. Its actualHours are now real net
   // hours worked (no cap), and required training is hours worked. The v2.10.18
   // exclusion (Training was a flat, capped credit) no longer applies — see
-  // docs/TIMEKEEPING_GLOSSARY.md. trainingHours is kept for the log line only.
+  // docs/TIMEKEEPING_GLOSSARY.md.
+  // BB-171: except PadPro — Training stays out of the 80h and is paid under TR only.
+  const countTraining = trainingCountsTowardOt(companyId);
   const approved = await prisma.timeLogApproval.findMany({
     where: {
       cutoffPeriodId,
@@ -196,7 +199,10 @@ async function computeOtForCutoffBasis(cutoffPeriodId, userId, companyId) {
         ? (new Date(a.approvedClockOut) - new Date(a.approvedClockIn)) / 3600000
         : parseFloat(a.timeLog?.netWorkedHours?.toString() ?? 0);
 
-    if (a.timeLog?.punchType === "TRAINING") trainingHours += hours;
+    if (a.timeLog?.punchType === "TRAINING") {
+      trainingHours += hours;
+      if (!countTraining) return sum; // BB-171
+    }
     return sum + hours;
   }, 0);
 
@@ -227,7 +233,7 @@ async function computeOtForCutoffBasis(cutoffPeriodId, userId, companyId) {
       update: hoursChanged ? { otHours, status: "pending" } : { otHours },
     });
 
-    console.log(`[OT] Upserted cutoff block — ${userId}: ${otHours}h OT (${otBasisHours.toFixed(2)}h worked vs ${threshold}h threshold; incl. ${trainingHours.toFixed(2)}h training)`);
+    console.log(`[OT] Upserted cutoff block — ${userId}: ${otHours}h OT (${otBasisHours.toFixed(2)}h worked vs ${threshold}h threshold; ${trainingHours.toFixed(2)}h training ${countTraining ? "included" : "not counted"})`);
   } else {
     const deleted = await prisma.cutoffOtBlock.deleteMany({
       where: { cutoffPeriodId, userId, date },

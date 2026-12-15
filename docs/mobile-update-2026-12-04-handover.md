@@ -35,6 +35,7 @@ This file is the one list to work from. It replaces sending the per-ticket mobil
 | 6 | BB-151 | Company settings writers are admin-only | **SHOULD CHECK** | v2.11.26 |
 | 6b | BB-160 | Leave notice rule: earliest leave start date | **MUST CHANGE** (small) | next release |
 | 6c | BB-161 | OT approval mode: pre-approval = "Request OT" during today's shift + push notifications | **MUST CHANGE** | next release |
+| 6d | BB-168 | Intelligent leave request: the server works out the leave hours. Added 2026-12-15, full hand-over in `docs/mobile-update-BB-168.md` | **MUST CHANGE** | v2.14.0 |
 | 7 | others | BB-121, BB-124 leave times, BB-144, BB-148, BB-149, BB-154/155, BB-156 | **NO CHANGE** | various |
 
 ### Part 2: still open from the last hand-over (BB-143)
@@ -180,6 +181,7 @@ A company can require leave to be filed a number of **calendar days** ahead.
 - It applies to every leave type and everyone who files.
 - `POST /api/leaves/submit` refuses an earlier From date: **400 `LEAVE_NOTICE_REQUIRED`** with `message`, `earliestDate` (`YYYY-MM-DD`) and `noticeDays`. Show `message` and keep the form filled in.
 - Leaves already filed aren't affected.
+- **Changed 2026-12-15 (BB-168):** days the employee already punched are exempt, so **don't block today in the date picker**. See `docs/mobile-update-BB-168.md`, section 2.
 
 ## 6c. BB-161 OT approval mode (pre / post) — MUST CHANGE
 Reference (full payloads): `docs/client-update-BB-160-161.md`, Part B sections 2, 3 and 6.

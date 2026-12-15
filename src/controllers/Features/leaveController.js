@@ -5,9 +5,10 @@ const { HUMAN_ONLY } = require("@utils/systemAgent");
 const {
   calcDailyHours, calcRequestedHours, leaveVisibilityWhere,
   findLeavePunchOverlaps, describeLeavePunchOverlaps,
-  leaveDayWindows, attachLeaveWindows,
+  leaveDayWindows, attachLeaveWindows, leaveDayPlan,
 } = require("@utils/leaveUtils");
 const { previewLeaveApproval, applyLeaveApproval } = require("@services/Leave/leaveApprovalService");
+const { recomputePunchesForLeave } = require("@services/Leave/partialLeaveService"); // BB-168
 const { isTracked, fyLabel, dateColStr } = require("@services/Leave/leaveCreditService");
 const { createNotification } = require("@services/notificationService");
 const { getEligibleApprovers, getDirectSupervisors } = require("@services/Approvers/approverResolutionService");
@@ -57,6 +58,27 @@ function _parseTimeHHMM(hhmm) {
   return new Date(Date.UTC(1970, 0, 1, h, m, 0));
 }
 
+// ─── BB-168: does every calendar day in [from, to] have a counted punch? ─────
+async function _allDaysPunched(userId, fromStr, toStr, tz) {
+  if (toStr < fromStr) return true;
+  const punches = await prisma.timeLog.findMany({
+    where: {
+      userId,
+      timeIn: { gte: moment.tz(fromStr, tz).startOf("day").toDate(), lte: moment.tz(toStr, tz).endOf("day").toDate() },
+    },
+    select: { timeIn: true, approvals: { select: { status: true } } },
+  });
+  const days = new Set(
+    punches
+      .filter((p) => !(p.approvals.length > 0 && p.approvals.every((a) => a.status === "excluded")))
+      .map((p) => moment(p.timeIn).tz(tz).format("YYYY-MM-DD"))
+  );
+  for (let d = moment.utc(fromStr); d.format("YYYY-MM-DD") <= toStr; d.add(1, "day")) {
+    if (!days.has(d.format("YYYY-MM-DD"))) return false;
+  }
+  return true;
+}
+
 // ─── Attach requestedHours to a list of already-formatted leave records ───────
 async function _attachRequestedHours(leaves) {
   const hours = await Promise.all(
@@ -66,6 +88,7 @@ async function _attachRequestedHours(leaves) {
         requestedEndTime:   l.requestedEndTime,
         excludeShiftIds:    Array.isArray(l.excludedShiftIds) ? l.excludedShiftIds : [],
         includeWeekends:    l.includeWeekends !== false,
+        minusPunches:       true, // BB-168
       }).catch(() => null)
     )
   );
@@ -275,10 +298,14 @@ const submitLeaveRequest = async (req, res) => {
 
   // BB-160: leave notice rule — the leave must start at least N calendar days after
   // today (company zone). Every leave type, every role; checked only when filing.
+  // BB-168: days the employee already punched are exempt (leaving mid-day sick can't
+  // be filed weeks ahead) — the request passes when every day before the earliest
+  // allowed date has a counted punch.
   if (company?.leaveNoticeEnabled) {
     const days = company.leaveNoticeDays || 14;
     const earliest = moment.tz(companyTz).startOf("day").add(days, "days");
-    if (fromDateStr < earliest.format("YYYY-MM-DD"))
+    if (fromDateStr < earliest.format("YYYY-MM-DD") &&
+        !(await _allDaysPunched(req.user.id, fromDateStr, moment.min(moment(toDateStr), earliest.clone().subtract(1, "day")).format("YYYY-MM-DD"), companyTz)))
       return res.status(400).json({
         code:         "LEAVE_NOTICE_REQUIRED",
         message:      `Leave must be requested at least ${days} day${days === 1 ? "" : "s"} ahead. The earliest start date is ${earliest.format("MMM D, YYYY")}.`,
@@ -333,14 +360,41 @@ const submitLeaveRequest = async (req, res) => {
   }
   const includeWeekendsFlag = includeWeekends === false ? false : true;
 
-  // BB-124: refuse a leave that covers time the employee already punched
-  // (incl. still clocked in). Same window as the hours charged — see
-  // findLeavePunchOverlaps. One overlapping day blocks the whole request.
+  // BB-168 (Intelligent Leave Request): on a shift day the leave covers only the part
+  // of the shift not punched. A day whose whole shift was worked, or that the employee
+  // is still clocked in on, has nothing to take — refuse with the days listed.
+  const plan = await leaveDayPlan(req.user.id, fromDateStr, toDateStr, {
+    requestedStartTime,
+    requestedEndTime,
+    excludeShiftIds: sanitizedExcludedShiftIds,
+    includeWeekends: includeWeekendsFlag,
+  });
+  const clockedIn = plan.filter((d) => d.status === "clocked_in");
+  if (clockedIn.length)
+    return res.status(409).json({
+      code:    "LEAVE_DAY_CLOCKED_IN",
+      message: `You are still clocked in on ${clockedIn.map((d) => d.date).join(", ")}. Clock out first, then file the leave for the rest of the shift.`,
+      days:    clockedIn,
+    });
+  const worked = plan.filter((d) => d.status === "worked");
+  if (worked.length)
+    return res.status(409).json({
+      code:    "LEAVE_DAY_WORKED",
+      message: `You worked your whole shift on ${worked.map((d) => d.date).join(", ")}, so there is nothing to take as leave that day. Remove ${worked.length === 1 ? "it" : "them"} from the request.`,
+      days:    worked,
+    });
+  if (!plan.some((d) => d.hours > 0))
+    return res.status(400).json({ code: "LEAVE_NO_HOURS", message: "This request covers no scheduled time.", days: plan });
+
+  // BB-124: refuse a leave that covers time the employee already punched. BB-168:
+  // shift days already leave the punched time out, so this now only catches days
+  // without a shift (the entered window / whole day).
   const punchOverlaps = await findLeavePunchOverlaps(req.user.id, fromDateStr, toDateStr, {
     requestedStartTime,
     requestedEndTime,
     excludeShiftIds: sanitizedExcludedShiftIds,
     includeWeekends: includeWeekendsFlag,
+    minusPunches:    true,
   });
   if (punchOverlaps.length > 0)
     return res.status(409).json({
@@ -443,6 +497,7 @@ async function _withLeaveWindows(leave, rows) {
       requestedEndTime:   leave.requestedEndTime,
       excludeShiftIds:    Array.isArray(leave.excludedShiftIds) ? leave.excludedShiftIds : [],
       includeWeekends:    leave.includeWeekends !== false,
+      minusPunches:       true, // BB-168
     });
     return attachLeaveWindows(rows, windows);
   } catch (err) {
@@ -458,6 +513,7 @@ async function _leavePunchOverlaps(leave) {
       requestedEndTime:   leave.requestedEndTime,
       excludeShiftIds:    Array.isArray(leave.excludedShiftIds) ? leave.excludedShiftIds : [],
       includeWeekends:    leave.includeWeekends !== false,
+      minusPunches:       true, // BB-168
     });
   } catch (err) {
     console.error("❌ BB-124 punch overlap check failed:", err);
@@ -625,6 +681,9 @@ const approveLeave = async (req, res) => {
 
   try {
     await applyLeaveApproval(leave, policy, req.user.id, approverComments);
+    // BB-168: the day's undecided punches follow the leave (no automatic lunch).
+    recomputePunchesForLeave(leave).catch((e) =>
+      console.error("[BB-168] punch recompute after leave approval failed:", e.message));
   } catch (err) {
     // Compensate — release the claim so the leave isn't stuck "approved" with no ledger effect
     await prisma.leave.update({ where: { id: leaveId }, data: { status: stage } }).catch(() => {});
@@ -851,8 +910,9 @@ const getLeaveDays = async (req, res) => {
   const leave = await prisma.leave.findUnique({
     where:  { id: leaveId },
     select: {
-      id: true, userId: true, startDate: true, endDate: true,
+      id: true, userId: true, startDate: true, endDate: true, status: true,
       requestedStartTime: true, requestedEndTime: true, excludedShiftIds: true, includeWeekends: true,
+      User: { select: { company: { select: { timeZone: true } } } },
     },
   });
   if (!leave) return res.status(404).json({ message: "Leave request not found." });
@@ -886,6 +946,29 @@ const getLeaveDays = async (req, res) => {
     }
   }
 
+  // BB-168: a request still waiting has no LeaveDay rows yet — return what it would
+  // cover today (same plan as the request form), so the details show times and hours.
+  // Paid / unpaid is only decided at approval, so it isn't given here.
+  if (["pending", "pending_secondary"].includes(leave.status)) {
+    const tz  = leave.User?.company?.timeZone || "America/Los_Angeles";
+    const ymd = (d) => moment(d).tz(tz).format("YYYY-MM-DD");
+    const plan = await leaveDayPlan(leave.userId, ymd(leave.startDate), ymd(leave.endDate), {
+      requestedStartTime: leave.requestedStartTime,
+      requestedEndTime:   leave.requestedEndTime,
+      excludeShiftIds:    Array.isArray(leave.excludedShiftIds) ? leave.excludedShiftIds : [],
+      includeWeekends:    leave.includeWeekends !== false,
+    });
+    return res.json({
+      preview:    true,
+      totalHours: +plan.reduce((t, d) => t + (d.hours || 0), 0).toFixed(2),
+      data: plan.map((d) => ({
+        date: d.date, isPaid: null, hours: d.hours, status: d.status,
+        punches: d.punches, windows: d.leave,
+        reverted: false, revertedAt: null, shortened: false, shortenedAt: null, originalHours: null,
+      })),
+    });
+  }
+
   const days = await prisma.leaveDay.findMany({
     where:   { leaveId },
     // BB-045: a day that got split by proration has two rows sharing the same
@@ -902,6 +985,11 @@ const getLeaveDays = async (req, res) => {
     // hours were returned to the balance and the day no longer counts as leave.
     reverted:   d.revertedAt != null,
     revertedAt: d.revertedAt ? d.revertedAt.toISOString() : null,
+    // BB-168: set when a punch was honored and the day was shortened to the time not
+    // worked — originalHours = the hours before, the windows below show what is left.
+    shortened:     d.trimmedAt != null,
+    shortenedAt:   d.trimmedAt ? d.trimmedAt.toISOString() : null,
+    originalHours: d.originalHours != null ? Number(d.originalHours) : null,
   }));
   // Each day's charged times: shift name + start–end (shift's zone), or the
   // requested times / whole day. Read live from the day's shift assignments.
@@ -1407,7 +1495,7 @@ const listBalances = async (req, res) => {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const getAffectedSchedules = async (req, res) => {
-  const { startDate, endDate, fromTime, toTime, includeWeekends } = req.query;
+  const { startDate, endDate, fromTime, toTime, includeWeekends, excludedShiftIds } = req.query;
   // BB-054: query params arrive as strings — only the literal "false" opts out.
   const includeWeekendsFlag = includeWeekends === "false" ? false : true;
 
@@ -1447,14 +1535,26 @@ const getAffectedSchedules = async (req, res) => {
           startTime:      true,
           endTime:        true,
           crossesMidnight: true,
+          timeZone:        true,
         },
       },
     },
-    orderBy: { assignedDate: "asc" },
+    orderBy: [{ assignedDate: "asc" }, { shift: { startTime: "asc" } }], // earliest shift first
   });
+
+  // BB-168: shift times as plain text in the shift's own zone (else the company's).
+  // startTime/endTime are clock times anchored to 1970-01-01 UTC, so a browser that
+  // converts them shows them shifted (8:00 AM read as 4:00 PM in Manila).
+  const me = await prisma.user.findUnique({
+    where:  { id: req.user.id },
+    select: { company: { select: { timeZone: true } } },
+  });
+  const companyTz = me?.company?.timeZone || "America/Los_Angeles";
+  const clock = (t) => (t ? moment.utc(t).format("h:mm A") : null);
 
   const data = userShifts.map((us) => {
     const s = us.shift;
+    const zone = s?.timeZone && moment.tz.zone(s.timeZone) ? s.timeZone : companyTz;
     let scheduledHours = null;
     if (s) {
       let hrs = (s.endTime.getTime() - s.startTime.getTime()) / 36e5;
@@ -1467,6 +1567,10 @@ const getAffectedSchedules = async (req, res) => {
       shiftName:      s?.shiftName ?? null,
       startTime:      s?.startTime ?? null,
       endTime:        s?.endTime ?? null,
+      startTimeLocal: clock(s?.startTime),
+      endTimeLocal:   clock(s?.endTime),
+      timeZone:       zone,
+      zoneLabel:      zone.split("/").pop().replace(/_/g, " "),
       crossesMidnight: s?.crossesMidnight ?? false,
       scheduledHours,
       isFallback:     false,
@@ -1508,13 +1612,43 @@ const getAffectedSchedules = async (req, res) => {
   // BB-124: punches that would make submit refuse this request, so the form
   // can warn first. Deselected shifts aren't known here (submit-only input),
   // so this may list a punch that a deselection would clear.
+  // BB-168: deselected shifts may now be sent (comma-separated ?excludedShiftIds=),
+  // only the requester's own count.
+  const wantedExcluded = String(excludedShiftIds || "").split(",").map((x) => x.trim()).filter(Boolean);
+  const ownExcluded = wantedExcluded.length
+    ? (await prisma.userShift.findMany({ where: { id: { in: wantedExcluded }, userId: req.user.id }, select: { id: true } })).map((u) => u.id)
+    : [];
+
   const punchOverlaps = await findLeavePunchOverlaps(req.user.id, startDate, endDate, {
     requestedStartTime,
     requestedEndTime,
+    excludeShiftIds: ownExcluded,
     includeWeekends: includeWeekendsFlag,
+    minusPunches:    true, // BB-168: shift days already leave punched time out
   }).catch(() => []);
 
-  return res.json({ data, punchOverlaps });
+  // BB-168 (Intelligent Leave Request): per day, what the leave would cover — the
+  // shift(s), the punches, the leave window(s) and hours, and a status the form uses
+  // to warn before submit ("worked" / "clocked_in" are refused).
+  const days = await leaveDayPlan(req.user.id, String(startDate).slice(0, 10), String(endDate).slice(0, 10), {
+    requestedStartTime,
+    requestedEndTime,
+    excludeShiftIds: ownExcluded,
+    includeWeekends: includeWeekendsFlag,
+  }).catch((err) => {
+    console.error("❌ BB-168 leave day plan failed:", err);
+    return [];
+  });
+
+  const isRefused = (d) => d.status === "worked" || d.status === "clocked_in";
+  return res.json({
+    data,
+    punchOverlaps,
+    days,
+    // Days that can't be taken don't count toward the total.
+    totalHours:  +days.filter((d) => !isRefused(d)).reduce((t, d) => t + (d.hours || 0), 0).toFixed(2),
+    refusedDays: days.filter(isRefused).map((d) => d.date),
+  });
 };
 
 // ─────────────────────────────────────────────────────────────────────────────

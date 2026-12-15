@@ -190,7 +190,7 @@ async function loadReviewed({ company, tz, period, userIds, f, isBnC }) {
     if (!groups.has(key)) {
       groups.set(key, {
         userId: tl.userId, date, clockIn: null, clockOut: null, firstIn: tl.timeIn, lastOut: tl.timeOut,
-        punchType: tl.punchType || "REGULAR", worked: 0, am: null, regular: null, pm: null, scheduled: null,
+        punchType: tl.punchType || "REGULAR", worked: 0, training: 0, am: null, regular: null, pm: null, scheduled: null,
         late: 0, undertime: 0, coffeeMinutes: 0, lunchMinutes: 0, approvedOt: 0, statuses: [],
         fixedHoursScheduledHours: 0, isOffDay: false, isFixedHours: fixedUserIds.has(tl.userId),
         gross: null, firstLog: tl, lastLog: tl, lunchLog: null,
@@ -218,6 +218,8 @@ async function loadReviewed({ company, tz, period, userIds, f, isBnC }) {
       if (a.segmentType === "driver_pm") g.pm = (g.pm ?? 0) + payable;
     } else {
       g.worked += payable;
+      // BB-171: kept apart, so a day with a regular punch too doesn't count as all training.
+      if (tl.punchType === "TRAINING") g.training += payable;
       if (tl.punchType === "TRAINING") g.punchType = "TRAINING";
       else if (g.punchType !== "TRAINING" && g.punchType !== "DRIVER_AIDE") g.punchType = tl.punchType || "REGULAR";
     }
@@ -237,7 +239,9 @@ async function loadReviewed({ company, tz, period, userIds, f, isBnC }) {
 
   const rows = [...groups.values()].map((g) => {
     const isDA = g.punchType === "DRIVER_AIDE";
-    const worked = isDA ? (g.am || 0) + (g.regular || 0) + (g.pm || 0) : g.worked;
+    // BB-171: a Driver/Aide day moved to Training keeps its (excluded) segments; the
+    // training hours used to be dropped here.
+    const worked = isDA ? (g.am || 0) + (g.regular || 0) + (g.pm || 0) + g.training : g.worked;
     let otHours = 0;
     let otStatus = "—";
     if (isBnC) {
@@ -260,6 +264,7 @@ async function loadReviewed({ company, tz, period, userIds, f, isBnC }) {
       clockAdjusted: moved(g.clockIn, g.firstIn) || moved(g.clockOut, g.lastOut),
       punchType: g.punchType,
       worked: r2(worked),
+      training: r2(g.training), // BB-171: the part of worked that is training
       am: r2(g.am),
       regular: r2(g.regular),
       pm: r2(g.pm),
@@ -503,6 +508,7 @@ async function buildPunchLogReport(actor, query = {}) {
     periods,
     basis,
     generatedAt: moment().tz(tz),
+    userIds: allIds, // BB-169: everyone in the report's scope (the Payroll Grid adds Holiday Leave recipients)
     rows,
     byEmployee,
     fixedHours,

@@ -110,6 +110,14 @@
       "subject": "Website inquiry: {{inquirer}}",
       "preheader": "{{name}}{{#if company}} ({{company}}){{/if}} · {{email}}",
       "sent_when": "BB-145: a visitor sends the contact form on mybizbuddy.co. Goes to CONTACT_FORM_TO only, Reply-To = the visitor."
+    },
+    {
+      "key": "feedback-received",
+      "name": "In-app feedback received (team inbox)",
+      "file": "feedback-received.html",
+      "subject": "Feedback #{{log_number}} · {{category_label}}: {{title}}",
+      "preheader": "{{company}} · {{sender}}",
+      "sent_when": "BB-112: someone sends Send Feedback in the app. Goes to FEEDBACK_EMAIL_TO (else CONTACT_FORM_TO). No description: read it in System Admin."
     }
   ]
 }

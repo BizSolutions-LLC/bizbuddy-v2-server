@@ -125,8 +125,8 @@ router.patch(
 
 /**
  * @route   PATCH /api/cutoff-periods/:id/ot-blocks/:otBlockId
- * @desc    Approve or exclude a computed OT block (B&C only)
- * @body    { action: 'approve' | 'exclude', notes?: string }
+ * @desc    Approve or exclude a computed OT block, or reset a decided one to pending (BB-121)
+ * @body    { action: 'approve' | 'exclude' | 'reset', notes?: string }
  * @access  Admin, Supervisor, Superadmin
  * NOTE: Must be before /:id/approvals/:approvalId to avoid route collision
  */
@@ -140,8 +140,10 @@ router.patch(
 
 /**
  * @route   PATCH /api/cutoff-periods/:id/fixed-hours/:fixedHoursId
- * @desc    BB-089 — override a fixed-hours employee's flat hours for this cutoff
- * @body    { hours: number, notes?: string }
+ * @desc    BB-089 — override a fixed-hours employee's flat hours for this cutoff.
+ *          BB-170: the hours are otherwise calculated (flat − absent rostered days);
+ *          an override stops that. { auto: true } returns to the calculated hours.
+ * @body    { hours: number, notes?: string } | { auto: true, notes?: string }
  * @access  Admin, Supervisor, Superadmin
  */
 router.patch(

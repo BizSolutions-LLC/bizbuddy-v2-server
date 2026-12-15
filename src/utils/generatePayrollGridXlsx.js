@@ -4,7 +4,7 @@
 // template (utils/xlsx/reportWorkbook.js). Same figures as the CSV version
 // (services/Reports/punchLogPayrollGrid.js) and the same core idea: one column
 // group per DATE with that day's Driver Aide AM / Regular / Driver Aide PM hours,
-// then the totals (AM, Regular, PM, Driving, TR, SL, OT, Total).
+// then the totals (AM, Regular, PM, Driving, TR, SL, HL, OT, Total). BB-169: HL = Holiday Leave.
 //
 // Layout (row 8 onward, under the title block):
 //   row 8  ID | Name of Employee | Role | <Mon 10-14> (merged ×3) … | Total Hours (merged ×3) | Driving Hrs | TR | SL | OT | Total
@@ -14,7 +14,7 @@
 //
 // BB-150: when the grid carries `xlsx` (buildPayrollGrid with labels), a day with no
 // hours (date columns = dates someone punched, as before) shows one label across its
-// AM / Regular / PM cells: the leave code (SL, VL, …; grey = unpaid), HOL, Absent or OFF.
+// AM / Regular / PM cells: the leave code (SL, VL, …; grey = unpaid), HL (BB-169), Absent or OFF.
 // Labels add no hours; totals are unchanged.
 
 const moment = require("moment-timezone");
@@ -57,13 +57,13 @@ function generatePayrollGridXlsx(grid) {
   const LEAD = 3; // ID, Name, Role
   const firstDateCol = LEAD + 1;
   const totalsCol = firstDateCol + dates.length * 3; // Total Hours AM
-  const TOTAL_KEYS = ["am", "regular", "pm", "driving", "training", "sick", "overtime", "total"];
+  const TOTAL_KEYS = ["am", "regular", "pm", "driving", "training", "sick", "holidayLeave", "overtime", "total"];
   const lastCol = totalsCol + TOTAL_KEYS.length - 1;
   const basisLabel = { final: "Final", preliminary: "Preliminary", partial: "Partly final" }[basis];
 
   const widths = [10, 24, 18];
   for (let i = 0; i < dates.length * 3; i++) widths.push(7.5);
-  widths.push(9, 9, 9, 9, 7.5, 7.5, 7.5, 9);
+  widths.push(9, 9, 9, 9, 7.5, 7.5, 7.5, 7.5, 9);
 
   const { ws, startRow } = XL.addCustomSheet(book, {
     name: "Payroll Grid",
@@ -110,7 +110,7 @@ function generatePayrollGridXlsx(grid) {
     style.subHeader(s);
   });
   style.groupEdge(ws.getCell(r2, totalsCol));
-  [["Driving Hrs", "AM + PM"], ["TR"], ["SL"], ["OT"], ["Total"]].forEach(([label, sub], k) => {
+  [["Driving Hrs", "AM + PM"], ["TR"], ["SL"], ["HL"], ["OT"], ["Total"]].forEach(([label, sub], k) => {
     const col = totalsCol + 3 + k;
     if (sub) {
       ws.getCell(r1, col).value = label;
@@ -194,15 +194,16 @@ function generatePayrollGridXlsx(grid) {
   // ── Legend and notes ──
   const noteCols = Math.min(lastCol, LEAD + 12);
   [
-    "TR - Training · SL - Sick Leave · OT - Overtime. Driving Hrs = Driver Aide AM + PM. Training hours show under Regular on each day and in TR in the totals.",
+    "TR - Training · SL - Sick Leave · HL - Holiday Leave · OT - Overtime. Driving Hrs = Driver Aide AM + PM. Training hours show under Regular on each day and in TR in the totals.",
+    "HL is the Holiday Leave the company applied (each recipient's rostered hours that day), paid whether or not they worked; hours worked that day are in the daily cells and Regular. Like SL, HL is listed beside Total, not in it.",
     `Dates are in ${tz} (the company's time zone). ${basis === "preliminary" ? "Live punches: hours can still change in cutoff review." : "Locked or processed cutoffs show the reviewed, paid hours."}`,
-    "Fixed-hours employees (marked \"(fixed hours)\"): Regular = their fixed hours minus sick leave; daily cells show the hours worked, capped at one shift; Total adds their approved off-day overtime.",
+    "Fixed-hours employees (marked \"(fixed hours)\"): Regular = their fixed hours minus sick leave and Holiday Leave; daily cells show the hours worked, capped at one shift; Total adds their approved off-day overtime.",
     "SL is approved, paid sick leave in the range (on locked cutoffs, leave days with no punch, or whose punch was excluded in cutoff review). OT is the approved overtime recorded in cutoff review.",
     ...(grid.xlsx
       ? [
           `Day labels (a day with no hours): ${[
             ...grid.xlsx.legend.map((l) => `${l.code} - ${l.name}`),
-            "HOL - Company holiday",
+            "HL - Holiday Leave",
             "OFF - No shift scheduled",
             "Absent - Scheduled, no punch, no leave",
           ].join(" · ")}. Leave codes in grey are unpaid. A leave code in a single AM / Regular / PM cell = leave on that shift only (the rest of the day was worked); hover a leave code for its hours, shift and times. Labels add no hours; future days show only leave and holidays.`,

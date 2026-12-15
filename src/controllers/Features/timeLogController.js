@@ -1194,7 +1194,18 @@ const getCompanyTimeLogs = async (req, res) => {
           r.shiftToday  = shifts.map((s) => s.shift.shiftName).filter(Boolean).join(", ") || "—";
           r.userShifts  = shifts;
           // Driver/Aide days have several shifts: the regular one is the punch's shift.
-          r.userShift   = shifts.find((s) => /regular/i.test(s.shift.shiftName || "")) ?? shifts[0] ?? null;
+          // BB-168: a regular punch on a several-shift day takes the shift it overlaps
+          // most (was the first one found, e.g. 8–10 AM for a 4:20 AM punch).
+          r.userShift   = shifts.length > 1 && !String(r.punchType || "").startsWith("DRIVER_AIDE")
+            ? matchShiftToWindow(shifts, new Date(r.timeIn), new Date(r.timeOut ?? r.timeIn), shiftZone(shifts[0].shift))
+            : shifts.find((s) => /regular/i.test(s.shift.shiftName || "")) ?? shifts[0] ?? null;
+          // The cutoff page reads the first shift of this list as the punch's shift:
+          // the matching one goes first, the rest by start time.
+          if (shifts.length > 1) {
+            const at = (u) => new Date(u.shift.startTime ?? 0).getTime();
+            r.userShifts = [...shifts].sort((a, b) =>
+              (b === r.userShift) - (a === r.userShift) || at(a) - at(b));
+          }
         });
       }
     }

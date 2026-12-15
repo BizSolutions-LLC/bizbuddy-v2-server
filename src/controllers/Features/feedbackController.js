@@ -4,6 +4,8 @@ const { prisma } = require("@config/connection");
 const https = require("https");
 const http = require("http");
 const { URL } = require("url");
+const { notifyTeam } = require("@services/Analytics/feedbackAdminService"); // BB-112
+const { readScreenshot, storeScreenshot, ScreenshotError } = require("@services/Features/feedbackScreenshotService"); // BB-112
 
 const VALID_CATEGORIES = ["bug", "suggestion", "question", "other"];
 
@@ -130,7 +132,7 @@ exports.submitFeedback = async (req, res) => {
   try {
     const {
       category, title, description, page,
-      submittedAt, submittedBy, userAgent, screenResolution,
+      submittedAt, userAgent, screenResolution,
     } = req.body;
     const { id: userId, companyId } = req.user;
 
@@ -146,6 +148,15 @@ exports.submitFeedback = async (req, res) => {
       return res.status(400).json({ error: "title must be at least 3 characters." });
     }
 
+    // BB-112: optional screenshot, checked before anything is saved.
+    let shot = null;
+    try {
+      shot = readScreenshot(req.body);
+    } catch (e) {
+      if (e instanceof ScreenshotError) return res.status(400).json({ error: e.message, code: e.code });
+      throw e;
+    }
+
     const { browser, os, device } = parseUserAgent(userAgent || req.headers["user-agent"]);
 
     const feedback = await prisma.feedback.create({
@@ -156,7 +167,8 @@ exports.submitFeedback = async (req, res) => {
         title:           title.trim(),
         description:     description.trim(),
         page:            page        || null,
-        submittedAt:     submittedAt ? new Date(submittedAt) : null,
+        // BB-112: the sender's device clock; an unreadable value is dropped, not a 500.
+        submittedAt:     submittedAt && !isNaN(new Date(submittedAt)) ? new Date(submittedAt) : null,
         userAgent:       userAgent   || req.headers["user-agent"] || null,
         screenResolution: screenResolution || null,
         browser,
@@ -165,9 +177,12 @@ exports.submitFeedback = async (req, res) => {
       },
     });
 
-    // Resolve submitter info
-    let fullName = submittedBy?.name || "";
-    if (!fullName) {
+    // Resolve submitter info. BB-112: always from the signed-in account, never from
+    // the body's submittedBy (the browser can send anything there).
+    let fullName = "";
+    if (req.user.isSystemAgent) {
+      fullName = "B. Buddy";
+    } else {
       const profile = await prisma.userProfile.findUnique({
         where: { userId },
         select: { firstName: true, lastName: true },
@@ -179,15 +194,27 @@ exports.submitFeedback = async (req, res) => {
 
     const resolvedSubmittedBy = {
       name:  fullName,
-      email: submittedBy?.email || req.user.email || "",
-      role:  submittedBy?.role  || req.user.role  || "",
+      email: req.user.email || "",
+      role:  req.user.role  || "",
     };
 
+    // BB-112: the screenshot is stored after the report, so a storage problem never
+    // loses the report; the answer says whether it was kept.
+    const screenshot = shot ? await storeScreenshot(feedback, shot) : null;
+
     fireWebhook(feedback, resolvedSubmittedBy);
+    // BB-112: team email (no description, no image; read them in System Admin). Never blocks.
+    notifyTeam(feedback, { viaBBuddy: !!req.user.isSystemAgent, hasScreenshot: !!screenshot?.stored });
 
     return res.status(201).json({
-      message: "Feedback submitted successfully.",
-      data: { id: feedback.id, logNumber: feedback.logNumber },
+      message: screenshot && !screenshot.stored
+        ? "Feedback submitted. The screenshot couldn't be saved."
+        : "Feedback submitted successfully.",
+      data: {
+        id: feedback.id,
+        logNumber: feedback.logNumber,
+        screenshot: screenshot ? { stored: screenshot.stored, ...(screenshot.reason && !screenshot.stored && { reason: screenshot.reason }) } : null,
+      },
     });
   } catch (err) {
     console.error("[feedback] submitFeedback error:", err);

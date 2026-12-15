@@ -31,6 +31,7 @@ const { prisma } = require("@config/connection");
 const { HUMAN_ONLY } = require("@utils/systemAgent");
 const { resolveRequester } = require("@services/Reports/reportRequester");
 const { leaveCode } = require("@services/Reports/punchLogPayrollGrid");
+const { windowOf, loadPunches, lockOf } = require("@services/Schedules/rosterRules"); // BB-173
 
 const DEFAULT_TZ = "America/Los_Angeles";
 const MAX_DAYS = 62;
@@ -199,6 +200,11 @@ async function buildPatientRoster(actor, query = {}) {
     };
   };
 
+  // BB-173: what the page may edit (days before today are closed)
+  const today = moment.tz(tz).format("YYYY-MM-DD");
+  const lockedDates = dates.filter((d) => d < today);
+  const punches = to >= today ? await loadPunches(prisma, userIds, tz) : new Map();
+
   // ── Group: patient → slot → day → people ──
   const blank = () => ({ scheduledHours: 0, coveredHours: 0, leaveHours: 0, approvedLeaveHours: 0, pendingLeaveHours: 0, people: 0, needsCover: 0 });
   const add = (t, s) => {
@@ -232,6 +238,10 @@ async function buildPatientRoster(actor, query = {}) {
     const slot = slots.get(key);
     const ymd = ymdOf(a.assignedDate);
     if (!slot.days[ymd]) slot.days[ymd] = [];
+    const leave = leaveFor(a.userId, ymd, a.id);
+    const lockedReason = lockOf({
+      date: ymd, win: windowOf({ ...a, date: ymd }, tz), punches: punches.get(a.userId), onLeave: Boolean(leave), companyTz: tz,
+    });
     slot.days[ymd].push({
       userShiftId: a.id,
       userId: a.userId,
@@ -241,7 +251,9 @@ async function buildPatientRoster(actor, query = {}) {
       employeeId: a.user.employeeId ?? null,
       department: a.user.department ? { id: a.user.department.id, name: a.user.department.name } : null,
       status: a.status,
-      leave: leaveFor(a.userId, ymd, a.id),
+      leave,
+      editable: !lockedReason, // BB-173
+      lockedReason,
     });
   }
 
@@ -320,6 +332,7 @@ async function buildPatientRoster(actor, query = {}) {
       rangeLabel: from === to ? fmt(from) : `${fmt(from)} – ${fmt(to)}`,
     },
     dates,
+    lockedDates,
     patients: out,
     unscheduledPatients: unscheduled,
     dayTotals,

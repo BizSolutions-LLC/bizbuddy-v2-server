@@ -60,6 +60,11 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization"],
     credentials: true,
     exposedHeaders: ['Content-Disposition'],
+    // BB-121: browsers may reuse a preflight answer for 2 hours (Chrome's cap) instead
+    // of re-asking every 5 s — one round trip less per request. Caching only; the
+    // allowed origins, methods and headers above are unchanged and every real
+    // response still carries its own Access-Control-Allow-Origin check.
+    maxAge: 7200,
   })
 );
 
@@ -90,6 +95,9 @@ app.use((req, res, next) => {
     // BB-158: questionnaire answers can carry drawn signatures (base64 images,
     // ≤ 200 KB each after decoding), more than the 100 KB default.
     express.json({ limit: "2mb" })(req, res, next);
+  } else if (req.originalUrl === "/api/feedback" || req.originalUrl.startsWith("/api/feedback?")) {
+    // BB-112: Send Feedback can carry an optional screenshot (data URL, ≤ 3 MB decoded).
+    express.json({ limit: "5mb" })(req, res, next);
   } else if (req.originalUrl.startsWith("/api/schedule-import/confirm")) {
     // BB-103: the confirm body carries every preview item back (up to a few MB).
     express.json({ limit: "5mb" })(req, res, next);

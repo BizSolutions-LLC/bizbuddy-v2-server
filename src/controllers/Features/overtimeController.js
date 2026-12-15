@@ -4,6 +4,7 @@ const { prisma } = require("@config/connection");
 const { HUMAN_ONLY } = require("@utils/systemAgent");
 const { createNotification } = require("@services/notificationService");
 const moment = require("moment-timezone");
+const { trainingCountsTowardOt } = require("@config/companyTypes"); // BB-171
 
 // Derives the active cutoff period window from a seed definition
 function computeActiveCutoffPeriod(seedStartDate, durationDays, tz) {
@@ -74,8 +75,10 @@ async function computeOtEligibility(userId, companyId) {
     orderBy: { timeIn: "asc" },
   });
 
+  // BB-171: PadPro's Training hours don't count toward the OT threshold (paid under TR).
+  const countTraining = trainingCountsTowardOt(companyId);
   const accumulatedHours = logs.reduce(
-    (sum, l) => sum + parseFloat(l.netWorkedHours || 0), 0
+    (sum, l) => (l.punchType === "TRAINING" && !countTraining ? sum : sum + parseFloat(l.netWorkedHours || 0)), 0
   );
 
   const existingOT = await prisma.overtime.findMany({

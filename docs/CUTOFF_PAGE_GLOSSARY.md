@@ -16,7 +16,7 @@ formula-level terms; where the two differ, this file is newer.
 
 | Company | Type | OT rule | Lunch |
 |---|---|---|---|
-| **PadPro** | DayCare (Driver/Aide + Regular) | **Cutoff**: over **90h per cutoff** (leave, training, everything counted) | No lunch break. A punched lunch is taken off, never paid (minimum lunch = 0). |
+| **PadPro** | DayCare (Driver/Aide + Regular) | **Cutoff**: over **80h per cutoff** (company setting; confirmed 2026-12-11) (**Training not counted**, it's paid under TR: BB-171) | No lunch break. A punched lunch is taken off, never paid (minimum lunch = 0). |
 | **B&C** | B&C | **Daily**: over **8h per day**, whatever the schedule says | Per shift template: auto-lunch "Deducted" = unpaid, not deducted = paid (record only). |
 | **BizSolutions LLC** | DayCare (Regular) | **Daily**: over **8h per day**, verified OT only | Departments set to Unpaid, minimum lunch 60 min. |
 
@@ -44,7 +44,7 @@ formula-level terms; where the two differ, this file is newer.
 | **Undertime** | Clock-out before the shift end. |
 | **Over 8h** | Daily companies only: the day's hours are past 8h, so an OT decision is needed. |
 | **Segment** | PadPro Driver/Aide only: one punch split into **AM / Regular / PM**, each approved on its own. |
-| **Training** | A training punch. Paid at its net hours (no 8h cap), and counts toward OT. |
+| **Training** | A training punch. Paid at its net hours (no 8h cap), and counts toward OT. **PadPro: never OT, TR only** (BB-171). |
 
 ---
 
@@ -96,9 +96,9 @@ formula-level terms; where the two differ, this file is newer.
 
 | Term | Meaning |
 |---|---|
-| **OT rule (basis)** | How OT is measured, per company: **Daily** = hours past the threshold in one day (B&C, BizSolutions: 8h). **Cutoff** = hours past the threshold in the whole period (PadPro: 90h). **Weekly** = not built yet: it can be selected but calculates nothing (to be blocked). |
+| **OT rule (basis)** | How OT is measured, per company: **Daily** = hours past the threshold in one day (B&C, BizSolutions: 8h). **Cutoff** = hours past the threshold in the whole period (PadPro: 80h). **Weekly** = not built yet: it can be selected but calculates nothing (to be blocked). |
 | **OT block** | The OT waiting for a decision: **one per employee per day** (Daily) or **one per employee per cutoff** (Cutoff). Created by the server **after** the punches are approved, from approved hours only. |
-| **Approve OT / Exclude OT** | The decision on an OT block. Only approved OT is paid, on top of the regular hours. A decided block can't be changed directly; resetting the day's punch reopens it. |
+| **Approve OT / Exclude OT** | The decision on an OT block. Only approved OT is paid, on top of the regular hours. **Reset OT** sends a decided block back to pending (open periods only); resetting the day's punch also reopens it. |
 | **With OT** | Means something different for each company. **DayCare** (PadPro, BizSolutions): Scheduled "With OT" keeps the **real clock-out past the shift end** instead of cutting it, so the extra time reaches the OT block. **B&C:** Scheduled always cuts at the shift end; their OT is decided on the day's OT block. |
 | **OT to decide** | Sum of the pending OT blocks. |
 

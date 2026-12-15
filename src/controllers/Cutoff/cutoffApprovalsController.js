@@ -43,7 +43,7 @@ const getPendingApprovals = async (req, res) => {
       select: { gracePeriodMinutes: true }
     });
     
-    const gracePeriod = company?.gracePeriodMinutes || 15;
+    const gracePeriod = company?.gracePeriodMinutes ?? 15 /* BB-121: 0 = off */;
     
     // Build user filter based on department
     const userWhere = { companyId };
@@ -207,7 +207,7 @@ const getApprovalsByStatus = async (req, res) => {
       where: { id: companyId },
       select: { gracePeriodMinutes: true }
     });
-    const gracePeriod = company?.gracePeriodMinutes || 15;
+    const gracePeriod = company?.gracePeriodMinutes ?? 15 /* BB-121: 0 = off */;
     
     // Build user filter
     const userWhere = { companyId };
