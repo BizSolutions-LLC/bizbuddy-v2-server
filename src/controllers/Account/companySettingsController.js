@@ -3,12 +3,6 @@ const { prisma }           = require("@config/connection");
 const { BNC_COMPANY_IDS }  = require("@config/companyTypes");
 const { BREADCRUMB_INTERVAL_MINUTES } = require("@services/Locations/breadcrumbService"); // BB-163
 
-// BB-121 local Calendar preview (user, 2026-12-11): CUTOFF_CALENDAR_PREVIEW=on in a LOCAL
-// .env makes every company read as "calendar" so the Calendar page can be tested, and
-// nothing about the page type is saved (local uses the production database). Missing or
-// anything else, as on Render: List only, "calendar" refused, exactly as released.
-const CALENDAR_PREVIEW = process.env.CUTOFF_CALENDAR_PREVIEW === "on";
-const CUTOFF_PAGE_VIEW_OUT = CALENDAR_PREVIEW ? "calendar" : "list";
 const {
   COMPANY_CREDIT_SELECT,
   loadCreditCompany,
@@ -202,9 +196,8 @@ exports.getSettings = async (req, res) => {
     // BB-163: fixed every-minute collection, no longer a setting. Still sent so the
     // app (which reads it) collects every minute without a new release.
     formatted.breadcrumbIntervalMinutes = BREADCRUMB_INTERVAL_MINUTES;
-    // BB-121 (user, 2026-12-04): only the List type ships for now; Calendar comes later.
-    // Local preview flag: "calendar" for every company (see CALENDAR_PREVIEW).
-    formatted.cutoffPageView = CUTOFF_PAGE_VIEW_OUT;
+    // BB-121 (user, 2026-12-15): Calendar released. Each company's own choice, List by default.
+    formatted.cutoffPageView = company.cutoffPageView === "calendar" ? "calendar" : "list";
 
     formatted.isBNC = BNC_COMPANY_IDS.has(company.id);
 
@@ -282,9 +275,6 @@ exports.updateSettings = async (req, res) => {
     const VALID_CUTOFF_PAGE_VIEWS = ["list", "calendar"];
     if (cutoffPageView !== undefined && !VALID_CUTOFF_PAGE_VIEWS.includes(cutoffPageView))
       return res.status(400).json({ error: `cutoffPageView must be one of: ${VALID_CUTOFF_PAGE_VIEWS.join(", ")}` });
-    // BB-121 (user, 2026-12-04): Calendar isn't released yet; only List can be chosen.
-    if (cutoffPageView === "calendar" && !CALENDAR_PREVIEW)
-      return res.status(400).json({ code: "CUTOFF_CALENDAR_NOT_AVAILABLE", error: "The Calendar cutoff page isn't available yet. Use List." });
 
     // BB-129 phase 1: same rule — unknown documentation modes are rejected.
     const VALID_TASK_REPORT_MODES = ["freeform", "forms"];
@@ -337,15 +327,7 @@ exports.updateSettings = async (req, res) => {
       prisma.companyCutoffSettings.findUnique({ where: { companyId: req.user.companyId } }),
     ]);
 
-    // Local Calendar preview: a request that only picks the page type saves nothing;
-    // answer from the stored settings (no write, so no settings-history row either).
-    const previewOnly = CALENDAR_PREVIEW && isCutoffPageViewOnly;
-    const updated = previewOnly
-      ? await prisma.company.findUnique({
-          where: { id: req.user.companyId },
-          select: { companyCutoffSettings: true, ...SETTINGS_SELECT },
-        })
-      : await prisma.company.update({
+    const updated = await prisma.company.update({
       where: { id: req.user.companyId },
       data: {
         ...(defaultShiftHours !== undefined && {
@@ -449,8 +431,7 @@ exports.updateSettings = async (req, res) => {
         ...(ettEnabled !== undefined && { ettEnabled: Boolean(ettEnabled) }),
         ...(suiEnabled !== undefined && { suiEnabled: Boolean(suiEnabled) }),
         // ── BB-121 cutoff page type ──────────────────────────────────────────
-        // Never saved while the local Calendar preview is on.
-        ...(cutoffPageView !== undefined && !CALENDAR_PREVIEW && { cutoffPageView }),
+        ...(cutoffPageView !== undefined && { cutoffPageView }),
         // ── BB-129 clock-out documentation (trial) ─────────────────────────────
         ...(taskReportEnabled !== undefined && { taskReportEnabled: Boolean(taskReportEnabled) }),
         ...(taskReportMode !== undefined && { taskReportMode }),
@@ -519,7 +500,7 @@ exports.updateSettings = async (req, res) => {
         ...updated,
         ..._formatLeaveCredits(updated),
         breadcrumbIntervalMinutes: BREADCRUMB_INTERVAL_MINUTES, // BB-163: fixed
-        cutoffPageView: CUTOFF_PAGE_VIEW_OUT, // BB-121: List only for now; "calendar" under the local preview flag
+        cutoffPageView: updated.cutoffPageView === "calendar" ? "calendar" : "list", // BB-121
         cutoffSettings: cutoff
           ? {
               seedStartDate:     cutoff.seedStartDate.toISOString().slice(0, 10),
