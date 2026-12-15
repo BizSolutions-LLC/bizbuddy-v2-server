@@ -14,9 +14,11 @@ const { lunchOverlapMs }        = require("@services/timeLogComputeUtils");
 const { recomputeOtForTimeLog,
         recomputeAllOtForCutoff } = require("./cutoffOtService");
 const { findShiftForPunch }     = require("./shiftLookupUtils");
+const { isOnPartLeave, isSegmentOnPartLeave, workedPart } = require("@services/Leave/partialLeaveService"); // BB-168
 const { capToPreApproval }      = require("@services/Features/overtimeRequestService"); // BB-161
 const { isDriverSegmentPunchType, lastDriverSegment, applyTrainingHours } = require("@utils/punchTypeUtils");
 const { revertLeaveForPunch, honorPunchResult } = require("./leaveConflictCredit");
+const { graceRulesFor }         = require("@utils/graceRules"); // BB-121: grace settings, 0 = off
 
 // ── Strategy-level HTTP error ─────────────────────────────────────────────────
 class StrategyError extends Error {
@@ -204,10 +206,19 @@ function clampOutsideSchedule(timeLogId, finalClockIn, finalClockOut) {
  *     punched lunch → max(punched, company minimum); none → company minimum.
  * PadPro (minimum 0) only loses a punched lunch; BizSolutions (minimum 60) an hour.
  */
-function regularLunchHours(timeLog, company) {
+function regularLunchHours(timeLog, company, onPartLeave = false) {
   if (timeLog?.user?.department?.paidBreak) return 0;
   const minimumLunchMins = company?.minimumLunchMinutes ?? 60;
-  return Math.max(0, lunchDeductionFor(timeLog, minimumLunchMins)) / 60;
+  // BB-168: approved leave on the rest of the shift → only a punched lunch comes off.
+  return Math.max(0, lunchDeductionFor(timeLog, minimumLunchMins, { noAutoLunch: onPartLeave })) / 60;
+}
+
+/** BB-168: approved leave covers part of the picked shift. */
+function pickOnPartLeave(timeLog, pick) {
+  if (!pick) return false;
+  return isOnPartLeave({
+    userId: timeLog.userId, dateStr: pick.dateStr, start: pick.scheduledStart, end: pick.scheduledEnd,
+  });
 }
 
 /** Hours minus the lunch deduction, never below 0. */
@@ -243,10 +254,14 @@ function editNote(reason, notes) {
  *              (beyond → real). Early clock-in and staying late count as real.
  *   edit     — the edited times (the side not edited stays real). No snap.
  *
+ * BB-168, approved leave on part of the shift (onPartLeave): the leave pays the rest, so
+ * Scheduled = the worked part of the shift (refused when none of it was worked) and Raw
+ * has no grace. Otherwise the same minutes would be paid twice.
+ *
  * Lunch is taken off afterwards by the caller (regularLunchHours).
  * @returns {{ finalClockIn: Date, finalClockOut: Date|null, writeTimes: boolean, approvedClockIn: Date }}
  */
-function regularApprovalTimes({ timeLog, mode, withOT, editedClockIn, editedClockOut, pick, graceMs, earlyOutGraceMs }) {
+function regularApprovalTimes({ timeLog, mode, withOT, editedClockIn, editedClockOut, pick, graceMs, earlyOutGraceMs, onPartLeave = false }) {
   const realIn  = new Date(timeLog.timeIn);
   const realOut = timeLog.timeOut ? new Date(timeLog.timeOut) : null;
 
@@ -262,6 +277,17 @@ function regularApprovalTimes({ timeLog, mode, withOT, editedClockIn, editedCloc
 
   if (mode === "schedule") {
     if (!pick) return { finalClockIn: realIn, finalClockOut: realOut, writeTimes: true, approvedClockIn: realIn };
+    if (onPartLeave) {
+      const worked = workedPart(realIn, realOut, pick.scheduledStart, pick.scheduledEnd);
+      if (!worked) {
+        throw new StrategyError(
+          "This shift is already paid by approved leave and wasn't worked. Pick the shift that was worked, or use Raw.",
+          409, "SHIFT_ON_LEAVE"
+        );
+      }
+      const end = withOT && realOut > pick.scheduledEnd ? realOut : worked.end;
+      return { finalClockIn: worked.start, finalClockOut: end, writeTimes: true, approvedClockIn: worked.start };
+    }
     let outAt = pick.scheduledEnd;
     if (withOT && realOut && realOut > pick.scheduledEnd) outAt = realOut;
     return { finalClockIn: pick.scheduledStart, finalClockOut: outAt, writeTimes: true, approvedClockIn: pick.scheduledStart };
@@ -270,7 +296,7 @@ function regularApprovalTimes({ timeLog, mode, withOT, editedClockIn, editedCloc
   // raw
   let inAt  = realIn;
   let outAt = realOut;
-  if (pick) {
+  if (pick && !onPartLeave) {
     const lateMs = inAt - pick.scheduledStart;
     if (lateMs > 0 && lateMs <= graceMs) inAt = pick.scheduledStart;
     if (outAt) {
@@ -359,8 +385,9 @@ async function approveSingle(approvalId, {
     where:  { id: companyId },
     select: { gracePeriodMinutes: true, timeZone: true, defaultShiftHours: true, minimumLunchMinutes: true, earlyClockOutGraceMinutes: true },
   });
-  const gracePeriodMinutes = company?.gracePeriodMinutes ?? 15;
-  const graceMs            = (gracePeriodMinutes * 60 + 59) * 1000;
+  // BB-121: grace settings from one place (0 = off). See utils/graceRules.js.
+  const graceRules         = graceRulesFor(company);
+  const graceMs            = graceRules.lateGraceMs;
   const companyTz          = company?.timeZone || "America/Los_Angeles";
   const timeLog            = approval.timeLog;
 
@@ -403,7 +430,7 @@ async function approveSingle(approvalId, {
   // BB-121: Scheduled = the shift as scheduled; Raw = real punch + grace
   // settings; Edit = edited times. See regularApprovalTimes.
   const mode = isEdit ? "edit" : (approvalMode === "raw" ? "raw" : "schedule");
-  const earlyOutGraceMs = (company?.earlyClockOutGraceMinutes ?? 20) * 60 * 1000;
+  const earlyOutGraceMs = graceRules.earlyOutGraceMs;
 
   // Shift date + times in the shift's own zone; on a multi-shift day the picked one.
   const pick = await findShiftForPunch({
@@ -412,8 +439,9 @@ async function approveSingle(approvalId, {
   });
   requireShiftPick(pick, mode, shiftId);
 
+  const onPartLeave = await pickOnPartLeave(timeLog, pick); // BB-168
   const times = regularApprovalTimes({
-    timeLog, mode, withOT, editedClockIn, editedClockOut, pick, graceMs, earlyOutGraceMs,
+    timeLog, mode, withOT, editedClockIn, editedClockOut, pick, graceMs, earlyOutGraceMs, onPartLeave,
   });
   // BB-161: OT pre-approval rule — paid up to the schedule + the day's approved OT
   // (a pending OT request blocks: 409 OT_REQUEST_PENDING). No-op while the rule is off.
@@ -443,7 +471,7 @@ async function approveSingle(approvalId, {
   });
 
   // BB-121: unpaid lunch comes off (Department Lunch Break Policy + minimum lunch).
-  const lunchHours  = regularLunchHours(timeLog, company);
+  const lunchHours  = regularLunchHours(timeLog, company, onPartLeave);
   scheduledHours    = netOfLunch(scheduledHours, lunchHours);
   const actualHours = finalClockOut ? netOfLunch(calculateHours(finalClockIn, finalClockOut), lunchHours) : null;
 
@@ -509,12 +537,13 @@ async function approveBulk(cutoffPeriodId, timeLogIds, { action, approvalMode, u
     where:  { id: companyId },
     select: { gracePeriodMinutes: true, timeZone: true, defaultShiftHours: true, minimumLunchMinutes: true, earlyClockOutGraceMinutes: true },
   });
-  const gracePeriodMinutes = company?.gracePeriodMinutes ?? 15;
-  const graceMs            = (gracePeriodMinutes * 60 + 59) * 1000;
+  // BB-121: grace settings from one place (0 = off). See utils/graceRules.js.
+  const graceRules         = graceRulesFor(company);
+  const graceMs            = graceRules.lateGraceMs;
   const companyTz          = company?.timeZone || "America/Los_Angeles";
   // Driver/Aide regular-segment cap (unchanged; Training no longer uses it — BB-149).
   const maxRegularSegHours = parseFloat((company?.defaultShiftHours ?? 8).toString());
-  const earlyOutGraceMs    = (company?.earlyClockOutGraceMinutes ?? 20) * 60 * 1000;
+  const earlyOutGraceMs    = graceRules.earlyOutGraceMs;
   const needsShiftPick     = []; // BB-121: Scheduled skipped — multi-shift day, pick needed
   const noShift            = []; // BB-121: Scheduled skipped — no shift that day
   const otRequestPending   = []; // BB-161: skipped — that day's OT request is still pending
@@ -574,13 +603,15 @@ async function approveBulk(cutoffPeriodId, timeLogIds, { action, approvalMode, u
         };
         const segHours = segHoursMap[approval.segmentType];
 
-        const approvedIn  = approvalMode === "schedule" && approval.segmentStart
+        // BB-168: leave on part of this segment → only what was worked, no grace.
+        const segOnLeave  = await isSegmentOnPartLeave(approval, companyTz);
+        const approvedIn  = approvalMode === "schedule" && !segOnLeave && approval.segmentStart
           ? new Date(approval.segmentStart)
           : approval.segmentStart
             ? new Date(Math.max(new Date(timeLog.timeIn).getTime(), new Date(approval.segmentStart).getTime()))
             : new Date(timeLog.timeIn);
         const isLastSegment = approval.segmentType === lastDriverSegment(timeLog.punchType);
-        const approvedOut = capRawSegmentOut(approvalMode, approvedIn,
+        const approvedOut = capRawSegmentOut(segOnLeave ? "raw" : approvalMode, approvedIn,
           (approvalMode === "raw" && isLastSegment && timeLog.timeOut)
             ? new Date(timeLog.timeOut)
             : approval.segmentEnd
@@ -591,7 +622,7 @@ async function approveBulk(cutoffPeriodId, timeLogIds, { action, approvalMode, u
         // Raw mode: grace-period snap affects the hours computation only — approvedIn
         // (displayed/stored clock-in) stays the actual punch.
         let creditedIn = approvedIn;
-        if (approvalMode !== "schedule" && approval.segmentStart) {
+        if (approvalMode !== "schedule" && !segOnLeave && approval.segmentStart) {
           const segStart = new Date(approval.segmentStart);
           const lateMs   = new Date(timeLog.timeIn).getTime() - segStart.getTime();
           if (lateMs > 0 && lateMs <= graceMs) creditedIn = segStart;
@@ -643,8 +674,9 @@ async function approveBulk(cutoffPeriodId, timeLogIds, { action, approvalMode, u
         continue;
       }
 
+      const onPartLeave = await pickOnPartLeave(timeLog, pick); // BB-168
       const times = regularApprovalTimes({
-        timeLog, mode, withOT: false, pick, graceMs, earlyOutGraceMs,
+        timeLog, mode, withOT: false, pick, graceMs, earlyOutGraceMs, onPartLeave,
       });
       // BB-161: OT pre-approval rule (see approveSingle). A pending OT request leaves the punch pending.
       let preCap;
@@ -672,7 +704,7 @@ async function approveBulk(cutoffPeriodId, timeLogIds, { action, approvalMode, u
       });
 
       // BB-121: unpaid lunch comes off (Department Lunch Break Policy + minimum lunch).
-      const lunchHours  = regularLunchHours(timeLog, company);
+      const lunchHours  = regularLunchHours(timeLog, company, onPartLeave);
       scheduledHours    = netOfLunch(scheduledHours, lunchHours);
       const actualHours = finalClockOut ? netOfLunch(calculateHours(finalClockIn, finalClockOut), lunchHours) : null;
 
@@ -764,7 +796,9 @@ async function approveDriverSegment(approval, { approvalMode, userId, notes, cut
   // "schedule" → snap clock-in to segment window start (full window credited).
   // "raw"      → use max(actual punch-in, segmentStart) — never go before the segment
   //              begins (the global clock-in precedes PM/Regular windows).
-  const approvedIn  = approvalMode === "schedule" && approval.segmentStart
+  // BB-168: leave on part of this segment → only what was worked, no grace.
+  const segOnLeave  = await isSegmentOnPartLeave(approval, company?.timeZone);
+  const approvedIn  = approvalMode === "schedule" && !segOnLeave && approval.segmentStart
     ? new Date(approval.segmentStart)
     : approval.segmentStart
       ? new Date(Math.max(new Date(timeLog.timeIn).getTime(), new Date(approval.segmentStart).getTime()))
@@ -775,7 +809,7 @@ async function approveDriverSegment(approval, { approvalMode, userId, notes, cut
   // Earlier segments still cap at segmentEnd to avoid double-counting — and, in Raw,
   // at the real clock-out when the employee left before the segment ended.
   const isLastSegment = approval.segmentType === lastDriverSegment(timeLog.punchType);
-  const approvedOut = capRawSegmentOut(approvalMode, approvedIn,
+  const approvedOut = capRawSegmentOut(segOnLeave ? "raw" : approvalMode, approvedIn,
     (approvalMode === "raw" && isLastSegment && timeLog.timeOut)
       ? new Date(timeLog.timeOut)
       : approval.segmentEnd
@@ -788,7 +822,7 @@ async function approveDriverSegment(approval, { approvalMode, userId, notes, cut
   // the company's grace window of the segment start, hours are still credited
   // from segmentStart, matching the REGULAR-punch raw behavior below.
   let creditedIn = approvedIn;
-  if (approvalMode !== "schedule" && approval.segmentStart) {
+  if (approvalMode !== "schedule" && !segOnLeave && approval.segmentStart) {
     const segStart = new Date(approval.segmentStart);
     const lateMs   = new Date(timeLog.timeIn).getTime() - segStart.getTime();
     if (lateMs > 0 && lateMs <= graceMs) creditedIn = segStart;
@@ -853,8 +887,9 @@ async function resolveConflict(approvalId, { cutoffPeriodId, choice, userId, com
     where:  { id: companyId },
     select: { gracePeriodMinutes: true, timeZone: true, defaultShiftHours: true, minimumLunchMinutes: true, earlyClockOutGraceMinutes: true },
   });
-  const gracePeriodMinutes = company?.gracePeriodMinutes ?? 15;
-  const graceMs            = (gracePeriodMinutes * 60 + 59) * 1000;
+  // BB-121: grace settings from one place (0 = off). See utils/graceRules.js.
+  const graceRules         = graceRulesFor(company);
+  const graceMs            = graceRules.lateGraceMs;
   const companyTz          = company?.timeZone || "America/Los_Angeles";
 
   // ── Honor leave: exclude the punch ───────────────────────────────────────
@@ -904,6 +939,8 @@ async function resolveConflict(approvalId, { cutoffPeriodId, choice, userId, com
     departmentId: timeLog.user?.departmentId, companyId, companyTz,
   });
 
+  const onPartLeave  = await pickOnPartLeave(timeLog, schedule); // BB-168: the leave keeps the rest
+
   let finalClockIn   = new Date(timeLog.timeIn);
   let finalClockOut  = timeLog.timeOut ? new Date(timeLog.timeOut) : null;
   let scheduledHours = null;
@@ -914,7 +951,7 @@ async function resolveConflict(approvalId, { cutoffPeriodId, choice, userId, com
 
     if (finalClockIn > scheduledClockIn) {
       const rawLateMs = finalClockIn - scheduledClockIn;
-      finalClockIn = rawLateMs <= graceMs ? scheduledClockIn : finalClockIn;
+      finalClockIn = !onPartLeave && rawLateMs <= graceMs ? scheduledClockIn : finalClockIn;
     } else {
       finalClockIn = scheduledClockIn;
     }
@@ -947,7 +984,7 @@ async function resolveConflict(approvalId, { cutoffPeriodId, choice, userId, com
   // set here, so every honored regular punch exported 0h. Same rule as the normal
   // Approve (approveSingle REGULAR): hours of the approved window.
   // BB-121: unpaid lunch comes off (Department Lunch Break Policy + minimum lunch).
-  const lunchHours  = regularLunchHours(timeLog, company);
+  const lunchHours  = regularLunchHours(timeLog, company, onPartLeave);
   scheduledHours    = netOfLunch(scheduledHours, lunchHours);
   const actualHours = finalClockOut ? netOfLunch(calculateHours(finalClockIn, finalClockOut), lunchHours) : null;
 

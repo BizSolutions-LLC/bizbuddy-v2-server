@@ -68,6 +68,17 @@ router.get("/emails/templates", verifySystemAdmin, emailLog.getEmailTemplates);
 router.post("/emails/test", verifySystemAdmin, emailLog.sendTestEmail);
 router.get("/emails/:id", verifySystemAdmin, emailLog.getEmailDetail);
 
+// BB-112: in-app feedback reports (Send Feedback), list / detail / status
+const feedbackAdmin = require("@controllers/Analytics/feedbackAdminController");
+router.get("/feedback", verifySystemAdmin, feedbackAdmin.getFeedbackList);
+// Who gets the "Feedback received" email: one field + Save on the Feedback page.
+// Before /feedback/:id so "recipients" isn't read as an id.
+router.get("/feedback/recipients", verifySystemAdmin, feedbackAdmin.getRecipients);
+router.put("/feedback/recipients", verifySystemAdmin, feedbackAdmin.saveRecipients);
+router.get("/feedback/:id", verifySystemAdmin, feedbackAdmin.getFeedbackDetail);
+router.patch("/feedback/:id", verifySystemAdmin, feedbackAdmin.updateFeedbackStatus);
+
+
 // BB-139: blank New Business Requirement Details workbook (.xlsx) to send before provisioning
 const { getOnboardingWorkbook } = require("@controllers/Analytics/onboardingWorkbookController");
 router.get("/onboarding-workbook", verifySystemAdmin, getOnboardingWorkbook);

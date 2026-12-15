@@ -2,6 +2,13 @@
 const { prisma }           = require("@config/connection");
 const { BNC_COMPANY_IDS }  = require("@config/companyTypes");
 const { BREADCRUMB_INTERVAL_MINUTES } = require("@services/Locations/breadcrumbService"); // BB-163
+
+// BB-121 local Calendar preview (user, 2026-12-11): CUTOFF_CALENDAR_PREVIEW=on in a LOCAL
+// .env makes every company read as "calendar" so the Calendar page can be tested, and
+// nothing about the page type is saved (local uses the production database). Missing or
+// anything else, as on Render: List only, "calendar" refused, exactly as released.
+const CALENDAR_PREVIEW = process.env.CUTOFF_CALENDAR_PREVIEW === "on";
+const CUTOFF_PAGE_VIEW_OUT = CALENDAR_PREVIEW ? "calendar" : "list";
 const {
   COMPANY_CREDIT_SELECT,
   loadCreditCompany,
@@ -196,7 +203,8 @@ exports.getSettings = async (req, res) => {
     // app (which reads it) collects every minute without a new release.
     formatted.breadcrumbIntervalMinutes = BREADCRUMB_INTERVAL_MINUTES;
     // BB-121 (user, 2026-12-04): only the List type ships for now; Calendar comes later.
-    formatted.cutoffPageView = "list";
+    // Local preview flag: "calendar" for every company (see CALENDAR_PREVIEW).
+    formatted.cutoffPageView = CUTOFF_PAGE_VIEW_OUT;
 
     formatted.isBNC = BNC_COMPANY_IDS.has(company.id);
 
@@ -275,7 +283,7 @@ exports.updateSettings = async (req, res) => {
     if (cutoffPageView !== undefined && !VALID_CUTOFF_PAGE_VIEWS.includes(cutoffPageView))
       return res.status(400).json({ error: `cutoffPageView must be one of: ${VALID_CUTOFF_PAGE_VIEWS.join(", ")}` });
     // BB-121 (user, 2026-12-04): Calendar isn't released yet; only List can be chosen.
-    if (cutoffPageView === "calendar")
+    if (cutoffPageView === "calendar" && !CALENDAR_PREVIEW)
       return res.status(400).json({ code: "CUTOFF_CALENDAR_NOT_AVAILABLE", error: "The Calendar cutoff page isn't available yet. Use List." });
 
     // BB-129 phase 1: same rule — unknown documentation modes are rejected.
@@ -329,7 +337,15 @@ exports.updateSettings = async (req, res) => {
       prisma.companyCutoffSettings.findUnique({ where: { companyId: req.user.companyId } }),
     ]);
 
-    const updated = await prisma.company.update({
+    // Local Calendar preview: a request that only picks the page type saves nothing;
+    // answer from the stored settings (no write, so no settings-history row either).
+    const previewOnly = CALENDAR_PREVIEW && isCutoffPageViewOnly;
+    const updated = previewOnly
+      ? await prisma.company.findUnique({
+          where: { id: req.user.companyId },
+          select: { companyCutoffSettings: true, ...SETTINGS_SELECT },
+        })
+      : await prisma.company.update({
       where: { id: req.user.companyId },
       data: {
         ...(defaultShiftHours !== undefined && {
@@ -341,8 +357,13 @@ exports.updateSettings = async (req, res) => {
             minimumLunchMinutes === null ? null : Number(minimumLunchMinutes) || 0,
         }),
         ...(gracePeriodMinutes !== undefined && {
+          // BB-121: 0 = grace off (utils/graceRules.js); null = back to the default 15.
           gracePeriodMinutes:
-            gracePeriodMinutes === null ? 15 : Number(gracePeriodMinutes) || 15,
+            gracePeriodMinutes === null
+              ? 15
+              : Number.isInteger(Number(gracePeriodMinutes)) && Number(gracePeriodMinutes) >= 0
+                ? Number(gracePeriodMinutes)
+                : 15,
         }),
         // ── OT configuration ────────────────────────
         ...(otBasis !== undefined && {
@@ -387,10 +408,11 @@ exports.updateSettings = async (req, res) => {
                 : undefined,
         }),
         ...(earlyClockOutGraceMinutes !== undefined && {
+          // BB-121: 0 = early clock-out grace off (utils/graceRules.js); null = default 20.
           earlyClockOutGraceMinutes:
             earlyClockOutGraceMinutes === null
               ? 20
-              : Number.isInteger(earlyClockOutGraceMinutes) && earlyClockOutGraceMinutes > 0
+              : Number.isInteger(earlyClockOutGraceMinutes) && earlyClockOutGraceMinutes >= 0
                 ? earlyClockOutGraceMinutes
                 : undefined,
         }),
@@ -427,7 +449,8 @@ exports.updateSettings = async (req, res) => {
         ...(ettEnabled !== undefined && { ettEnabled: Boolean(ettEnabled) }),
         ...(suiEnabled !== undefined && { suiEnabled: Boolean(suiEnabled) }),
         // ── BB-121 cutoff page type ──────────────────────────────────────────
-        ...(cutoffPageView !== undefined && { cutoffPageView }),
+        // Never saved while the local Calendar preview is on.
+        ...(cutoffPageView !== undefined && !CALENDAR_PREVIEW && { cutoffPageView }),
         // ── BB-129 clock-out documentation (trial) ─────────────────────────────
         ...(taskReportEnabled !== undefined && { taskReportEnabled: Boolean(taskReportEnabled) }),
         ...(taskReportMode !== undefined && { taskReportMode }),
@@ -496,7 +519,7 @@ exports.updateSettings = async (req, res) => {
         ...updated,
         ..._formatLeaveCredits(updated),
         breadcrumbIntervalMinutes: BREADCRUMB_INTERVAL_MINUTES, // BB-163: fixed
-        cutoffPageView: "list", // BB-121: List only for now
+        cutoffPageView: CUTOFF_PAGE_VIEW_OUT, // BB-121: List only for now; "calendar" under the local preview flag
         cutoffSettings: cutoff
           ? {
               seedStartDate:     cutoff.seedStartDate.toISOString().slice(0, 10),

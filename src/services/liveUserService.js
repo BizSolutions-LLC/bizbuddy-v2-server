@@ -44,6 +44,13 @@ function combineDateWithTimeTz(referenceDate, timeLikeDate, tz) {
  * the company timezone.  Falls back to timeIn + defaultShiftHours when no
  * shift is assigned.
  *
+ * Driver/Aide (full day or PM-only) punches end at the Driver PM window: the
+ * rostered "Driver/Aide PM Shift", else the company's shift template of that
+ * name — the same source the cutoff page uses for its segment windows
+ * (timeLogComputeService.resolveDriverAideSegments). PadPro rosters only the
+ * Regular Shift, so without this the punch was closed at the Regular end and
+ * the Driver PM segment was cut off (BB-121, Robert Ramirez 2026-11-25).
+ *
  * warnAt  = scheduledEnd − autoClockOutWarningHours
  * closeAt = scheduledEnd + autoClockOutGraceHours
  *
@@ -114,6 +121,23 @@ async function createLiveUser(userId, timeLogId, timeIn) {
           ? latestShift.timeZone
           : tz;
         scheduledEnd = combineDateWithTimeTz(clockInDate, latestShift.endTime, shiftTz);
+      }
+    }
+
+    // Driver/Aide: the day runs to the end of the Driver PM window.
+    const log = await prisma.timeLog.findUnique({ where: { id: timeLogId }, select: { punchType: true } });
+    if (log && (log.punchType === "DRIVER_AIDE" || log.punchType === "DRIVER_AIDE_PM")) {
+      const PM_NAME = "Driver/Aide PM Shift";
+      const pmShift =
+        userShifts.find((us) => us.shift?.shiftName === PM_NAME)?.shift ??
+        (await prisma.shift.findFirst({
+          where:  { companyId, shiftName: PM_NAME },
+          select: { endTime: true, timeZone: true },
+        }));
+      if (pmShift?.endTime) {
+        const pmTz  = pmShift.timeZone && moment.tz.zone(pmShift.timeZone) ? pmShift.timeZone : tz;
+        const pmEnd = combineDateWithTimeTz(clockInDate, pmShift.endTime, pmTz);
+        if (!scheduledEnd || pmEnd > scheduledEnd) scheduledEnd = pmEnd;
       }
     }
 

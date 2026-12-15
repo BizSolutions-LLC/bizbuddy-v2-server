@@ -15,7 +15,7 @@ const {
     updateUserShift,
     deleteUserShift,
   } = require("@controllers/Features/userShiftController");
-const { getPatientRoster, exportPatientRoster } = require("@controllers/Features/patientRosterController"); // BB-159
+const { getPatientRoster, exportPatientRoster, getAvailableEmployees, savePatientRosterChanges } = require("@controllers/Features/patientRosterController"); // BB-159
 
 router.get("/", authenticate, getUserShifts);
 router.get("/company-employees", authenticate, getCompanyEmployees);
@@ -29,6 +29,9 @@ router.get("/range", authenticate, authorizeRoles('admin', 'supervisor', 'supera
 // BB-159: Roster seen from the patient (Patient billing on only; 403 PATIENT_BILLING_OFF)
 router.get("/patient-roster", authenticate, authorizeRoles('admin', 'supervisor', 'superadmin'), getPatientRoster);
 router.get("/patient-roster/export", authenticate, authorizeRoles('admin', 'supervisor', 'superadmin'), exportPatientRoster);
+// BB-173: edit the patient roster (drag and drop)
+router.get("/patient-roster/available", authenticate, authorizeRoles('admin', 'supervisor', 'superadmin'), getAvailableEmployees);
+router.post("/patient-roster/changes", authenticate, authorizeRoles('admin', 'supervisor', 'superadmin'), savePatientRosterChanges);
 router.put("/:id", authenticate, authorizeRoles('admin', 'supervisor', 'superadmin'), updateUserShift);
 router.delete("/:id", authenticate, authorizeRoles('admin', 'supervisor', 'superadmin'), deleteUserShift);
 

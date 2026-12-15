@@ -191,8 +191,17 @@ async function computeBnC(timeLogId) {
   const coffeeBreakMins = sumCoffeeBreakMinutes(log.coffeeBreaks);
   const lunchMins       = lunchBreakMinutes(log.lunchBreak);
 
+  // BB-168: no automatic lunch when approved leave covers the rest of the shift;
+  // a lunch the employee punched still comes off, at its real length.
+  const noAutoLunch = effectiveShifts.length > 0 &&
+    await require("@services/Leave/partialLeaveService").isOnPartLeave({
+      userId: log.userId, dateStr: localDateStr, start: shiftStart, end: shiftEnd,
+    });
+
   let lunchDeductionMins;
-  if (log.autoLunchDeductionMinutes != null) {
+  if (noAutoLunch) {
+    lunchDeductionMins = log.autoLunchApplied || log.autoLunchDeductionMinutes != null ? 0 : lunchMins;
+  } else if (log.autoLunchDeductionMinutes != null) {
     // Auto-injected deductible lunch — exact value set at injection time
     lunchDeductionMins = log.autoLunchDeductionMinutes;
   } else if (log.autoLunchApplied) {

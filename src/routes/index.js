@@ -57,6 +57,7 @@ const setupGuideRoutes = require("@routes/Company/setupGuideRoutes");
 const dailyTaskReportRoutes = require("@routes/Features/dailyTaskReportRoutes"); // BB-129
 const taskReportFormRoutes = require("@routes/Features/taskReportFormRoutes"); // BB-129 phase 1
 const patientRoutes = require("@routes/Features/patientRoutes"); // BB-154
+const holidayRoutes = require("@routes/Features/holidayRoutes"); // BB-169
 const patientHoursReportRoutes = require("@routes/Reports/patientHoursReportRoutes"); // BB-154
 const mileageReportRoutes = require("@routes/Reports/mileageReportRoutes"); // BB-163
 const employeeMapRoutes = require("@routes/Features/employeeMapRoutes"); // BB-128
@@ -78,6 +79,7 @@ router.use("/timelogs", timeLogsRoutes);
 router.use("/task-reports", dailyTaskReportRoutes); // BB-129
 router.use("/task-report-forms", taskReportFormRoutes); // BB-129 phase 1
 router.use("/patients", patientRoutes); // BB-154 patient billing
+router.use("/holidays", holidayRoutes); // BB-169 holidays + Holiday Leave
 router.use("/presence", userPresenceRoutes);
 router.use("/leaves", leavesRoutes);
 router.use("/location", locationRoutes);

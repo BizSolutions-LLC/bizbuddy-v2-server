@@ -151,6 +151,20 @@ async function calcDailyHours(userId, startISO, endISO, options = {}) {
     cursor.add(1, "day");
   }
 
+  // BB-168: on a day with a plotted shift, the leave covers only the part of the
+  // chosen shift(s) the employee didn't punch (see leaveDayWindows minusPunches).
+  if (options.minusPunches && datesWithShift.size) {
+    const windows = await leaveDayWindows(userId, startISO, endISO, options);
+    const byDate = new Map();
+    for (const w of windows) {
+      if (w.kind !== "shift") continue;
+      byDate.set(w.date, (byDate.get(w.date) || 0) + w.hours);
+    }
+    for (const d of days) {
+      if (datesWithShift.has(d.date)) d.hours = +((byDate.get(d.date) || 0).toFixed(2));
+    }
+  }
+
   return days;
 }
 
@@ -260,7 +274,7 @@ async function findLeavePunchOverlaps(userId, startISO, endISO, options = {}) {
  *   shiftName: string|null, startLocal: "h:mm A", endLocal: "h:mm A", hours }>>} in date order
  */
 async function leaveDayWindows(userId, startISO, endISO, options = {}) {
-  const { requestedStartTime, requestedEndTime, excludeShiftIds, includeWeekends = true } = options;
+  const { requestedStartTime, requestedEndTime, excludeShiftIds, includeWeekends = true, minusPunches = false, now = new Date() } = options;
   const excludeSet = new Set(excludeShiftIds || []);
 
   const user = await prisma.user.findUnique({
@@ -314,6 +328,36 @@ async function leaveDayWindows(userId, startISO, endISO, options = {}) {
     hours:      +((to - from) / 36e5).toFixed(2),
   });
 
+  // BB-168: punches that count (not every cutoff approval excluded); an open punch
+  // runs until now. Loaded only when the caller wants worked time taken out.
+  let punchIntervals = [];
+  if (minusPunches && shiftsByDate.size) {
+    const spanFrom = startDate.clone().subtract(1, "day").toDate();
+    const spanTo   = endDate.clone().add(2, "day").toDate();
+    const punches = await prisma.timeLog.findMany({
+      where:  { userId, timeIn: { lt: spanTo }, OR: [{ timeOut: null }, { timeOut: { gt: spanFrom } }] },
+      select: { timeIn: true, timeOut: true, approvals: { select: { status: true } } },
+    });
+    punchIntervals = punches
+      .filter((p) => !(p.approvals.length > 0 && p.approvals.every((a) => a.status === "excluded")))
+      .map((p) => [new Date(p.timeIn).getTime(), (p.timeOut ? new Date(p.timeOut) : now).getTime()])
+      .filter(([a, b]) => b > a);
+  }
+  // A shift window minus the punched intervals → the pieces left (≥ 1 minute).
+  const minus = (from, to) => {
+    let pieces = [[from.valueOf(), to.valueOf()]];
+    for (const [pa, pb] of punchIntervals) {
+      const next = [];
+      for (const [a, b] of pieces) {
+        if (pb <= a || pa >= b) { next.push([a, b]); continue; }
+        if (pa > a) next.push([a, pa]);
+        if (pb < b) next.push([pb, b]);
+      }
+      pieces = next;
+    }
+    return pieces.filter(([a, b]) => b - a >= 60000);
+  };
+
   const windows = [];
   const cursor = startDate.clone();
   while (cursor.isSameOrBefore(endDate, "day")) {
@@ -323,12 +367,18 @@ async function leaveDayWindows(userId, startISO, endISO, options = {}) {
     if (dayShifts) {
       const charged = dayShifts
         .filter((us) => !excludeSet.has(us.id))
-        .map((us) => {
+        .flatMap((us) => {
           const zone = us.shift.timeZone && moment.tz.zone(us.shift.timeZone) ? us.shift.timeZone : tz;
           const from = at(dateStr, us.shift.startTime, zone);
           let to     = at(dateStr, us.shift.endTime, zone);
           if (us.shift.crossesMidnight || !to.isAfter(from)) to = to.add(1, "day");
-          return item(dateStr, from, to, zone, "shift", us.shift.shiftName);
+          if (!minusPunches) return [item(dateStr, from, to, zone, "shift", us.shift.shiftName)];
+          const pieces = minus(from, to);
+          const whole = pieces.length === 1 && pieces[0][0] === from.valueOf() && pieces[0][1] === to.valueOf();
+          return pieces.map(([a, b]) => ({
+            ...item(dateStr, moment(a), moment(b), zone, "shift", us.shift.shiftName),
+            trimmed: !whole, // BB-168: part of the shift was worked
+          }));
         })
         .sort((a, b) => a.from - b.from);
       windows.push(...charged);
@@ -345,6 +395,97 @@ async function leaveDayWindows(userId, startISO, endISO, options = {}) {
     cursor.add(1, "day");
   }
   return windows;
+}
+
+/**
+ * BB-168 (Intelligent Leave Request): what a leave would cover on each day, so the
+ * employee never types times. Per day:
+ *   - a day with plotted shift(s): the chosen shift(s) minus the time already punched
+ *     (status "leave" = nothing punched, "partial" = part worked, "worked" = the whole
+ *     shift was worked → nothing left to take, "clocked_in" = still clocked in on it);
+ *   - no shift: the company default / entered window, as before (status "default");
+ *   - nothing charged (weekend excluded, every shift deselected): status "off".
+ * Punches whose cutoff approvals are all "excluded" don't count (same as BB-124).
+ *
+ * @returns {Promise<Array<{ date, status, scheduledHours, hours,
+ *   shifts: {shiftName, start, end, hours, zoneLabel}[], leave: {shiftName, start, end, hours, zoneLabel}[],
+ *   punches: {in, out, open}[] }>>}
+ */
+async function leaveDayPlan(userId, startISO, endISO, options = {}) {
+  const now = options.now || new Date();
+  const [daily, full, left, user] = await Promise.all([
+    calcDailyHours(userId, startISO, endISO, { ...options, minusPunches: false }),
+    leaveDayWindows(userId, startISO, endISO, { ...options, minusPunches: false }),
+    leaveDayWindows(userId, startISO, endISO, { ...options, minusPunches: true, now }),
+    prisma.user.findUnique({ where: { id: userId }, select: { company: { select: { timeZone: true } } } }),
+  ]);
+  const tz = user?.company?.timeZone || "America/Los_Angeles";
+  const fmtW = (w) => ({ shiftName: w.shiftName, start: w.startLocal, end: w.endLocal, hours: w.hours, zoneLabel: w.zoneLabel });
+  const byDate = (ws) => {
+    const m = new Map();
+    for (const w of ws) {
+      if (!m.has(w.date)) m.set(w.date, []);
+      m.get(w.date).push(w);
+    }
+    return m;
+  };
+  const fullBy = byDate(full);
+  const leftBy = byDate(left);
+
+  // Punches on these days (company zone), for display and the "still clocked in" check.
+  const first = daily.length ? daily[0].date : null;
+  const last  = daily.length ? daily[daily.length - 1].date : null;
+  const punches = first
+    ? await prisma.timeLog.findMany({
+        where: {
+          userId,
+          timeIn: {
+            gte: moment.tz(first, tz).startOf("day").subtract(1, "day").toDate(),
+            lte: moment.tz(last, tz).endOf("day").add(1, "day").toDate(),
+          },
+        },
+        select: { timeIn: true, timeOut: true, approvals: { select: { status: true } } },
+        orderBy: { timeIn: "asc" },
+      })
+    : [];
+  const counted = punches.filter((p) => !(p.approvals.length > 0 && p.approvals.every((a) => a.status === "excluded")));
+
+  return daily.map((d) => {
+    const shiftWs = (fullBy.get(d.date) || []).filter((w) => w.kind === "shift");
+    const leftWs  = (leftBy.get(d.date) || []).filter((w) => w.kind === "shift");
+    const dayFrom = shiftWs.length ? Math.min(...shiftWs.map((w) => w.from.getTime())) : moment.tz(d.date, tz).startOf("day").valueOf();
+    const dayTo   = shiftWs.length ? Math.max(...shiftWs.map((w) => w.to.getTime())) : moment.tz(d.date, tz).endOf("day").valueOf();
+    const dayPunches = counted.filter((p) => {
+      const a = new Date(p.timeIn).getTime();
+      const b = (p.timeOut ? new Date(p.timeOut) : now).getTime();
+      return a < dayTo && b > dayFrom;
+    });
+    const scheduledHours = +shiftWs.reduce((t, w) => t + w.hours, 0).toFixed(2);
+    let status, hours;
+    if (shiftWs.length) {
+      hours = +leftWs.reduce((t, w) => t + w.hours, 0).toFixed(2);
+      if (dayPunches.some((p) => !p.timeOut)) status = "clocked_in";
+      else if (hours <= 0) status = "worked";
+      else if (hours < scheduledHours - 0.009) status = "partial";
+      else status = "leave";
+    } else {
+      hours = d.hours;
+      status = (fullBy.get(d.date) || []).length ? "default" : "off";
+    }
+    return {
+      date: d.date,
+      status,
+      scheduledHours: shiftWs.length ? scheduledHours : d.hours,
+      hours,
+      shifts: shiftWs.map(fmtW),
+      leave: shiftWs.length ? leftWs.map(fmtW) : (fullBy.get(d.date) || []).map(fmtW),
+      punches: dayPunches.map((p) => ({
+        in:   moment(p.timeIn).tz(tz).format("h:mm A"),
+        out:  p.timeOut ? moment(p.timeOut).tz(tz).format("h:mm A") : null,
+        open: !p.timeOut,
+      })),
+    };
+  });
 }
 
 /**
@@ -426,5 +567,6 @@ module.exports = {
   findLeavePunchOverlaps,
   describeLeavePunchOverlaps,
   leaveDayWindows,
+  leaveDayPlan, // BB-168
   attachLeaveWindows,
 };

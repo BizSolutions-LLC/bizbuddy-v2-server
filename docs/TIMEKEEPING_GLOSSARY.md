@@ -49,6 +49,12 @@ bi-weekly 5+5 day DayCare cutoff — 10 working days × 8h). Applies to `otBasis
 companies. B&C (`otBasis: "daily"`) uses a per-day threshold instead — see
 `CUTOFF_PERIOD_MODULE.md`.
 
+**BB-171 (2026-12-15): PadPro only, Training is out of OT again.** Training keeps its real net
+hours (no cap), is paid in full under TR and doesn't count toward the 80h; a fixed-hours
+employee's day-off training is TR on top of the fixed hours, not OT. Switch:
+`trainingCountsTowardOt(companyId)` in `src/config/companyTypes.js`. Every other company keeps
+BB-149, below.
+
 **BB-149 (2026-11-25): Training is no longer subtracted.** Training is now real net hours
 worked with no cap, and required training is hours worked, so it counts toward the OT
 Threshold like any other worked hour. The reasoning below now applies to paid SL only.

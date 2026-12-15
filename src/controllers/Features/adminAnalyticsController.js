@@ -189,7 +189,7 @@ exports.getAdminAnalytics = async (req, res) => {
 // BB-133: rebuilt on services/Analytics/attendanceAnalyticsService.js (company
 // time zone, range clamped to today, grace, overnight shifts, per-day late /
 // early / absent, leave + holidays, approved OT). Old field names are kept
-// with corrected values; new fields added (docs/client-update-BB-133.md).
+// with corrected values; new fields added (docs/changelog-v2.11.16.md).
 // Scope: admin / superadmin = whole company; supervisor = their department +
 // direct reports (same scope as the Employee Report page).
 exports.getAdminAnalyticsDashboard = async (req, res) => {

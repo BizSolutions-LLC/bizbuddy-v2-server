@@ -11,15 +11,19 @@
 //   row 2  ""  ID  Name of Employee  Role | per date: Driver Aide AM, Regular, Driver Aide PM | Driver Aide AM, Regular, Driver Aide PM, AM + PM, …, SL - Sick Leave
 //   one row per employee (Last, First), then a Total row.
 //   Daily cells: AM / Regular (+ Training) / PM hours; blank when 0.
-//   Totals: AM, Regular, PM, Driving (AM + PM), TR, SL, OT, Total (AM + Regular + PM + TR, + fixed-hours OT).
-//   BB-089 fixed-hours employees: Regular = fixed hours − SL, AM/PM/TR = 0, role "(fixed hours)",
+//   Totals: AM, Regular, PM, Driving (AM + PM), TR, SL, HL, OT, Total (AM + Regular + PM + TR, + fixed-hours OT).
+//   BB-089 fixed-hours employees: Regular = fixed hours − SL − HL, AM/PM/TR = 0, role "(fixed hours)",
 //   Total = Regular + their approved off-day OT; listed even with no punches.
+//   BB-171 (PadPro): their day-off training is TR, on top of the fixed hours, not OT.
+//   BB-169 HL = applied Identified Holiday Leave in the range (their rostered hours that day),
+//   paid whether or not they worked; like SL it sits beside Total, not in it. A recipient
+//   with no punch in the range is still listed.
 //
 // Intended differences from the browser version (see client hand-off item 14):
 //   - SL: every approved, paid sick leave in range (the page only loaded its newest 50
 //     leave requests), using the leave's real paid days (LeaveDay) when it has them.
 //   - OT: the approved overtime the cutoff review records — per-cutoff OT records for
-//     cutoff-basis companies (training excluded, as the cutoff review counts it), daily
+//     cutoff-basis companies (training counts, except PadPro: BB-171), daily
 //     OT blocks for B&C, approved OT requests for daily/weekly companies.
 //   - ID: the company employee ID only, never the internal user id.
 //
@@ -32,6 +36,9 @@ const { calcDailyHours } = require("@utils/leaveUtils");
 const { buildPunchLogReport, reportFileName } = require("@services/Reports/punchLogReportService");
 const { resolveRange, buildAttendance, loadCompanyRules } = require("@services/Analytics/attendanceAnalyticsService");
 const { leaveDayWindows } = require("@utils/leaveUtils");
+const { grantsFor } = require("@services/Features/holidayService");
+
+const { trainingCountsTowardOt } = require("@config/companyTypes");
 
 const DA_TYPES = new Set(["DRIVER_AIDE", "DRIVER_AIDE_AM", "DRIVER_AIDE_PM"]);
 const calYmd = (d) => (d instanceof Date ? d.toISOString() : String(d)).slice(0, 10);
@@ -79,7 +86,8 @@ async function loadSickLeaves(userIds, from, to) {
 /**
  * Sick-leave hours per user.
  *  - Locked/processed cutoff (based on getCutoffApprovals' standalone leave rows): each
- *    leave day inside the cutoff with no counted punch that day — the paid LeaveDay hours,
+ *    leave day inside the cutoff — the paid LeaveDay hours (BB-168: also on a day with a
+ *    punch, where the leave covers only the time not worked),
  *    or for a legacy leave without LeaveDay rows, the scheduled hours when the leave is
  *    paid. BB-124: a day whose punches were all excluded counts as no punch (the cutoff
  *    review page still treats it as punched).
@@ -131,7 +139,11 @@ async function sickLeaveHours(report, employees, defaultShiftHours) {
       }
       for (let d = moment.utc(start); d.isSameOrBefore(moment.utc(end)); d.add(1, "day")) {
         const ymd = d.format("YYYY-MM-DD");
-        if (ymd < p.start || ymd > p.end || punched.has(`${leave.userId}|${ymd}`)) continue;
+        if (ymd < p.start || ymd > p.end) continue;
+        // BB-168: LeaveDay hours are what the leave pays after any punch on that day was
+        // settled (reverted = gone, shortened = the time not worked), so they count even
+        // when the day has a punch. Legacy leaves without day rows keep the old rule.
+        if (!hasDays && punched.has(`${leave.userId}|${ymd}`)) continue;
         add(leave.userId, hasDays ? paidByDate.get(ymd) || 0 : leave.isPaid ? n(scheduled?.get(ymd)) : 0);
       }
     }
@@ -193,14 +205,14 @@ async function approvedOvertime(report, employees) {
 
 // ── BB-150: day labels for the Excel grid ─────────────────────────────────────
 // A day with no hours gets a label instead of a blank: the leave code (SL, VL, …;
-// unpaid flagged), HOL (company holiday), Absent (scheduled, no punch, no leave, day
+// unpaid flagged), HL (BB-169 Holiday Leave, recipients only; any other holiday is an ordinary day), Absent (scheduled, no punch, no leave, day
 // over) or OFF (no shift on the schedule). Hours always win; labels add no hours.
 // Columns are still only the dates someone punched.
 // Scheduled / absent follow the Overview rules (attendanceAnalyticsService, BB-133:
 // UserShift rows, company zone, range clamped to today). Future days only get
 // leave / holiday labels. Excel only: the CSV keeps its blanks.
 
-const RESERVED_CODES = new Set(["HOL", "OFF", "ABS", "TR", "OT"]);
+const RESERVED_CODES = new Set(["HOL", "HL", "OFF", "ABS", "TR", "OT"]);
 const r2 = (v) => Math.round(v * 100) / 100;
 // Which grid cell a shift belongs to: "Driver/Aide AM Shift" → am, "… PM Shift" → pm, else regular.
 function segmentOfShift(name) {
@@ -229,7 +241,7 @@ function leaveCode(name) {
  * @returns {Promise<{ dates: string[], legend: {code,name}[], labelOf: (userId, ymd) => null | { text, kind, paid } }>}
  *   kind: "leave" | "holiday" | "absent" | "off"
  */
-async function buildDayLabels(report, companyId, userIds, dates) {
+async function buildDayLabels(report, companyId, userIds, dates, hlGrants = []) {
   // Columns stay the dates someone punched (user, 2026-11-25: no column for a day
   // nobody worked); labels only fill an employee's empty cells on those dates.
   const from = report.filters.rangeFrom;
@@ -241,7 +253,7 @@ async function buildDayLabels(report, companyId, userIds, dates) {
   const range = resolveRange({ period: "custom", startDate: from, endDate: to }, report.company.timeZone, { maxCustomDays: 400 });
   const rules = await loadCompanyRules(companyId);
 
-  const [attendance, leaveDays, holidays] = await Promise.all([
+  const [attendance, leaveDays] = await Promise.all([
     buildAttendance({ company: rules, userIds, range }),
     prisma.leaveDay.findMany({
       where: { date: { gte: dbFrom, lte: dbTo }, revertedAt: null, leave: { userId: { in: userIds }, status: "approved" } },
@@ -255,7 +267,6 @@ async function buildDayLabels(report, companyId, userIds, dates) {
         },
       },
     }),
-    prisma.holiday.findMany({ where: { companyId, date: { gte: dbFrom, lte: dbTo } }, select: { date: true, name: true } }),
   ]);
 
   const policyIds = [...new Set(leaveDays.map((l) => l.leave.policyId || l.leave.leaveType).filter(Boolean))];
@@ -307,10 +318,19 @@ async function buildDayLabels(report, companyId, userIds, dates) {
     if (!prev.notes.includes(note)) prev.notes.push(note);
     leaveBy.set(k, prev);
   }
-  const holidaySet = new Set(holidays.map((h) => calYmd(h.date)));
+  // BB-169: only an applied Holiday Leave labels a day, and only for its recipients;
+  // any other holiday is an ordinary day (user, 2026-12-15).
+  const hlBy = new Map(hlGrants.map((g) => [`${g.userId}|${g.date}`, g]));
 
   const labelOf = (userId, ymd) => {
     const leave = leaveBy.get(`${userId}|${ymd}`);
+    const hl = hlBy.get(`${userId}|${ymd}`);
+    if (hl) {
+      return {
+        text: "HL", kind: "holiday",
+        note: [`Holiday Leave (${hl.holidayName}) ${r2(hl.hours)}h`, ...(leave ? leave.notes : [])].join("\n"),
+      };
+    }
     if (leave) {
       return {
         text: leave.code, kind: "leave", paid: leave.paid,
@@ -319,7 +339,6 @@ async function buildDayLabels(report, companyId, userIds, dates) {
         note: leave.notes.join("\n"),
       };
     }
-    if (holidaySet.has(ymd)) return { text: "HOL", kind: "holiday" };
     if (range.empty || ymd > range.today) return null; // future: no OFF / Absent guesses
     const day = attendance.get(userId)?.get(ymd);
     if (day?.absent) return { text: "Absent", kind: "absent" }; // spelled out (user: "ABS" read awkwardly)
@@ -345,7 +364,15 @@ async function buildPayrollGrid(actor, query = {}, { labels = false } = {}) {
   const dates = [...new Set(rows.map((r) => r.date))].sort();
   const fixedByUser = new Map();
   for (const fh of fixedHours) fixedByUser.set(fh.userId, (fixedByUser.get(fh.userId) || 0) + n(fh.hours));
-  const employees = [...new Set([...rows.map((r) => r.userId), ...fixedByUser.keys()])];
+  // BB-169: applied Holiday Leave in the range, for everyone in the report's scope.
+  const hlGrants = await grantsFor(actor.companyId, {
+    userIds: report.userIds || [...new Set([...rows.map((r) => r.userId), ...fixedByUser.keys()])],
+    from: report.filters.rangeFrom,
+    to: report.filters.rangeTo,
+  });
+  const hlByUser = new Map();
+  for (const g of hlGrants) hlByUser.set(g.userId, (hlByUser.get(g.userId) || 0) + g.hours);
+  const employees = [...new Set([...rows.map((r) => r.userId), ...fixedByUser.keys(), ...hlByUser.keys()])];
 
   const [people, sl, ot] = await Promise.all([
     employees.length
@@ -375,10 +402,10 @@ async function buildPayrollGrid(actor, query = {}, { labels = false } = {}) {
   // ── Header rows ──
   const dateRow = ["", "", "", ""];
   for (const d of dates) dateRow.push("", String(Number(d.slice(8, 10))), "");
-  dateRow.push("Total Hours", "", "", "Driving Hrs", "TR", "SL", "OT", "Total", "", "TR - Training");
+  dateRow.push("Total Hours", "", "", "Driving Hrs", "TR", "SL", "HL", "OT", "Total", "", "TR - Training");
   const colRow = ["", "ID", "Name of Employee", "Role"];
   for (let i = 0; i < dates.length; i++) colRow.push("Driver Aide AM", "Regular", "Driver Aide PM");
-  colRow.push("Driver Aide AM", "Regular", "Driver Aide PM", "AM + PM", "", "", "", "", "", "SL - Sick Leave");
+  colRow.push("Driver Aide AM", "Regular", "Driver Aide PM", "AM + PM", "", "", "", "", "", "", "SL - Sick Leave · HL - Holiday Leave");
 
   // ── Employee rows ──
   const byUserDate = new Map();
@@ -387,10 +414,10 @@ async function buildPayrollGrid(actor, query = {}, { labels = false } = {}) {
     if (!byUserDate.has(k)) byUserDate.set(k, []);
     byUserDate.get(k).push(r);
   }
-  const grand = { am: 0, reg: 0, pm: 0, driving: 0, tr: 0, sl: 0, ot: 0, fixedOt: 0 };
+  const grand = { am: 0, reg: 0, pm: 0, driving: 0, tr: 0, sl: 0, hl: 0, ot: 0, fixedOt: 0 };
   const dataRows = [];
   const gridEmployees = []; // the same figures as numbers, for the Excel version
-  const dayLabels = labels ? await buildDayLabels(report, actor.companyId, sorted.map((u) => u.id), dates) : null;
+  const dayLabels = labels ? await buildDayLabels(report, actor.companyId, sorted.map((u) => u.id), dates, hlGrants) : null;
 
   for (const u of sorted) {
     const isFixed = fixedByUser.has(u.id);
@@ -413,9 +440,12 @@ async function buildPayrollGrid(actor, query = {}, { labels = false } = {}) {
         const training = r.punchType === "TRAINING";
         const da = DA_TYPES.has(r.punchType);
         am += da && r.am != null ? n(r.am) : 0;
-        reg += da && r.regular != null ? n(r.regular) : training ? 0 : n(r.worked);
+        // BB-171: reviewed rows say how much of the day is training (a day can have both);
+        // live rows are one punch each, so the whole row is training or none of it.
+        const trH = r.training != null ? n(r.training) : training ? n(r.worked) : 0;
+        reg += da && r.regular != null ? n(r.regular) : Math.max(0, n(r.worked) - trH);
         pm += da && r.pm != null ? n(r.pm) : 0;
-        tr += training ? n(r.worked) : 0;
+        tr += trH;
       }
       tAM += am;
       tReg += reg;
@@ -449,18 +479,23 @@ async function buildPayrollGrid(actor, query = {}, { labels = false } = {}) {
       : null;
 
     const slH = sl.get(u.id) || 0;
+    const hlH = hlByUser.get(u.id) || 0;
     const otH = ot.get(u.id) || 0;
     const fixedOt = isFixed ? otH : 0;
     if (isFixed) {
+      // BB-171 (PadPro): day-off training stays in TR, less whatever an OT block computed
+      // before that rule already pays. Other companies: it's inside their OT.
+      tTR = trainingCountsTowardOt(actor.companyId)
+        ? 0
+        : Math.min(tTR, Math.max(0, tAM + tReg + tPM + tTR - otH));
       tAM = 0;
       tPM = 0;
-      tTR = 0;
-      tReg = Math.max(0, fixedByUser.get(u.id) - slH);
+      tReg = Math.max(0, fixedByUser.get(u.id) - slH - hlH); // BB-169: HL is inside the fixed rate
       row[3] = `${row[3]} (fixed hours)`;
     }
     const driving = tAM + tPM;
     const total = tAM + tReg + tPM + tTR + fixedOt;
-    row.push(cell(tAM), cell(tReg), cell(tPM), cell(driving), cell(tTR), cell(slH), cell(otH), cell(total));
+    row.push(cell(tAM), cell(tReg), cell(tPM), cell(driving), cell(tTR), cell(slH), cell(hlH), cell(otH), cell(total));
     dataRows.push(row);
     gridEmployees.push({
       userId: u.id,
@@ -470,7 +505,7 @@ async function buildPayrollGrid(actor, query = {}, { labels = false } = {}) {
       isFixed,
       days,
       ...(xlsxDays && { xlsxDays }),
-      totals: { am: tAM, regular: tReg, pm: tPM, driving, training: tTR, sick: slH, overtime: otH, total },
+      totals: { am: tAM, regular: tReg, pm: tPM, driving, training: tTR, sick: slH, holidayLeave: hlH, overtime: otH, total },
     });
 
     grand.am += tAM;
@@ -479,6 +514,7 @@ async function buildPayrollGrid(actor, query = {}, { labels = false } = {}) {
     grand.driving += driving;
     grand.tr += tTR;
     grand.sl += slH;
+    grand.hl += hlH;
     grand.ot += otH;
     grand.fixedOt += fixedOt;
   }
@@ -486,7 +522,7 @@ async function buildPayrollGrid(actor, query = {}, { labels = false } = {}) {
   const totalRow = ["Total", "", "", ""];
   for (let i = 0; i < dates.length; i++) totalRow.push("", "", "");
   totalRow.push(
-    cell(grand.am), cell(grand.reg), cell(grand.pm), cell(grand.driving), cell(grand.tr), cell(grand.sl), cell(grand.ot),
+    cell(grand.am), cell(grand.reg), cell(grand.pm), cell(grand.driving), cell(grand.tr), cell(grand.sl), cell(grand.hl), cell(grand.ot),
     cell(grand.am + grand.reg + grand.pm + grand.tr + grand.fixedOt)
   );
 
@@ -496,7 +532,7 @@ async function buildPayrollGrid(actor, query = {}, { labels = false } = {}) {
     employees: gridEmployees,
     grand: {
       am: grand.am, regular: grand.reg, pm: grand.pm, driving: grand.driving, training: grand.tr,
-      sick: grand.sl, overtime: grand.ot, total: grand.am + grand.reg + grand.pm + grand.tr + grand.fixedOt,
+      sick: grand.sl, holidayLeave: grand.hl, overtime: grand.ot, total: grand.am + grand.reg + grand.pm + grand.tr + grand.fixedOt,
     },
     // CSV (format=payroll-csv): the original two-header-row layout
     headers: dateRow,

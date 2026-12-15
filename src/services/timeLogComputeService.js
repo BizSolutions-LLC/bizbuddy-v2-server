@@ -106,8 +106,14 @@ function lunchBreakMinutes(lunchBreak) {
  * Lunch minutes to deduct from a punch. Same rule for REGULAR and TRAINING:
  * deductible auto lunch → its value; non-deductible auto lunch → 0;
  * punched lunch → max(punched, company minimum); no lunch → company minimum.
+ *
+ * BB-168: noAutoLunch (approved leave covers the rest of the shift) → nothing automatic:
+ * only a lunch the employee really punched comes off, at its real length.
  */
-function lunchDeductionFor(log, minimumLunchMins) {
+function lunchDeductionFor(log, minimumLunchMins, { noAutoLunch = false } = {}) {
+  if (noAutoLunch) {
+    return log.autoLunchApplied || log.autoLunchDeductionMinutes != null ? 0 : lunchBreakMinutes(log.lunchBreak);
+  }
   if (log.autoLunchDeductionMinutes != null) return log.autoLunchDeductionMinutes;
   if (log.autoLunchApplied) return 0;
   const lunchMins = lunchBreakMinutes(log.lunchBreak);
@@ -569,7 +575,12 @@ async function computeTimeLogSummary(timeLogId) {
   const coffeeBreakMins  = sumCoffeeBreakMinutes(log.coffeeBreaks);
   // Deductible auto lunch → its value; non-deductible auto lunch → 0 (paper trail);
   // punched lunch → max(punched, minimum); none → minimum. Shared with TRAINING (BB-149).
-  let lunchDeductionMins = lunchDeductionFor(log, minimumLunchMins);
+  // BB-168: no automatic lunch when approved leave covers the rest of the shift.
+  const noAutoLunch = !isDriverLog && effectiveShifts.length > 0 &&
+    await require("@services/Leave/partialLeaveService").isOnPartLeave({
+      userId: log.userId, dateStr: localDateStr, start: shiftStart, end: shiftEnd,
+    });
+  let lunchDeductionMins = lunchDeductionFor(log, minimumLunchMins, { noAutoLunch });
 
   const totalBreakMins = Math.round(coffeeBreakMins + lunchDeductionMins);
 

@@ -20,7 +20,8 @@
 //     earlyClockOutGraceMinutes (default 20). Not judged while a punch is open.
 //   - Absent = scheduled day with no punch that is already over (past day, or
 //     today after the shift ended), not an approved leave day (LeaveDay, not
-//     reverted) and not a company holiday.
+//     reverted) and not an applied Holiday Leave for that person (BB-169: any
+//     other holiday is an ordinary day).
 //   - Approved overtime = CutoffOtBlock rows with status "approved" (what Punch
 //     Logs and payroll use). They exist only once a cutoff is reviewed.
 //     "Hours beyond schedule" (worked − scheduled, scheduled days only) is
@@ -180,17 +181,15 @@ async function buildAttendance({ company, userIds, range }) {
       },
       select: { date: true, leave: { select: { userId: true } } },
     }),
-    prisma.holiday.findMany({
-      where: { companyId: company.id, date: { gte: dbFrom, lte: dbTo } },
-      select: { date: true, name: true },
-    }),
+    // BB-169: only an applied Holiday Leave excuses a day, and only for its recipients.
+    require("@services/Features/holidayService").grantsFor(company.id, { userIds, from: range.from, to: range.to }),
     prisma.cutoffOtBlock.findMany({
       where: { userId: { in: userIds }, date: { gte: dbFrom, lte: dbTo }, status: "approved" },
       select: { userId: true, date: true, otHours: true },
     }),
   ]);
 
-  const holidayByDay = new Map(holidays.map((h) => [dbYmd(h.date), h.name]));
+  const holidayLeaveBy = new Set(holidays.map((g) => `${g.userId}|${g.date}`));
   const key = (uid, ymd) => `${uid}|${ymd}`;
   const group = (rows, getKey) => {
     const m = new Map();
@@ -220,7 +219,7 @@ async function buildAttendance({ company, userIds, range }) {
       const dayPunches = punchesBy.get(k) || [];
       const dayShifts = (shiftsBy.get(k) || []).filter((s) => s.shift?.startTime && s.shift?.endTime);
       const onLeave = leaveSet.has(k);
-      const holiday = holidayByDay.has(ymd);
+      const holiday = holidayLeaveBy.has(k); // BB-169 Holiday Leave for this person
       const approvedOvertime = round2(otBy.get(k) || 0);
       if (!dayPunches.length && !dayShifts.length && !onLeave && !holiday && !approvedOvertime) continue;
 

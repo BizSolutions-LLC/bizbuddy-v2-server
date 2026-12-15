@@ -71,6 +71,7 @@ async function previewLeaveApproval(leave, policy) {
     requestedEndTime:   leave.requestedEndTime,
     excludeShiftIds:    Array.isArray(leave.excludedShiftIds) ? leave.excludedShiftIds : [],
     includeWeekends:    leave.includeWeekends !== false,
+    minusPunches:       true, // BB-168: shift days charge only the part not punched
   });
 
   if (!leave.isPaid) {
@@ -109,6 +110,7 @@ async function applyLeaveApproval(leave, policy, approverId, note) {
     requestedEndTime:   leave.requestedEndTime,
     excludeShiftIds:    Array.isArray(leave.excludedShiftIds) ? leave.excludedShiftIds : [],
     includeWeekends:    leave.includeWeekends !== false,
+    minusPunches:       true, // BB-168: shift days charge only the part not punched
   });
 
   if (!leave.isPaid) {
