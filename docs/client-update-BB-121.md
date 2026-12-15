@@ -1,5 +1,7 @@
 # Client update — BB-121 Cutoff Page type (List / Calendar)
 
+> **Update 2026-12-15: the Calendar is being released.** Follow `docs/client-update-BB-121-calendar-release.md`. The "List only" note below is history.
+>
 > **Release v2.12.0 (2026-12-04): List type only.** The Calendar type is not released yet (user decision). `GET /api/company-settings` always returns `cutoffPageView: "list"`, and `PATCH` with `"calendar"` returns 400 `CUTOFF_CALENDAR_NOT_AVAILABLE`. Hide the Calendar option (or show it as "Coming soon") and always show the List page. Everything else in this file (shift-zone fix, approve rules, sync job) ships now.
 
 **Server version:** v2.11.12. **Web only:** the mobile app is not affected.
