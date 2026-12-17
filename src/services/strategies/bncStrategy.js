@@ -18,6 +18,26 @@ const {
   matchShiftToWindow,
 } = require("@services/timeLogComputeUtils");
 
+/**
+ * BB-174: did the same person already have a lunch on an earlier punch that day
+ * (company-zone date)? A lunch = punched, automatic (deductible or not) or deducted.
+ * Read-only.
+ */
+async function hadLunchEarlierThatDay(log, localDateStr, tz) {
+  const dayStart = moment.tz(localDateStr, "YYYY-MM-DD", tz).startOf("day").toDate();
+  const earlier = await prisma.timeLog.findMany({
+    where: {
+      userId: log.userId,
+      id:     { not: log.id },
+      timeIn: { gte: dayStart, lt: new Date(log.timeIn) },
+    },
+    select: { lunchBreak: true, autoLunchApplied: true, lunchDeductionMinutes: true },
+  });
+  return earlier.some((e) =>
+    e.autoLunchApplied || (e.lunchDeductionMinutes ?? 0) > 0 || lunchBreakMinutes(e.lunchBreak) > 0
+  );
+}
+
 async function computeBnC(timeLogId) {
   // ── 1. Fetch TimeLog ──────────────────────────────────────────────────────
   const log = await prisma.timeLog.findUnique({
@@ -210,13 +230,26 @@ async function computeBnC(timeLogId) {
   } else if (lunchMins > 0) {
     // Manual lunch taken
     lunchDeductionMins = Math.max(lunchMins, minimumLunchMins);
-  } else {
-    // No lunch taken, no auto-lunch applied.
-    // B&C: only deduct if this shift/dept has deductible auto-lunch configured.
-    // Never blindly deduct minimumLunchMins — toggle must be explicitly on.
-    lunchDeductionMins = (breakConfig?.autoLunchEntitled && breakConfig?.autoBreakLunchDeductible)
-      ? (breakConfig?.autoBreakLunchMinutes ?? minimumLunchMins)
+  } else if (breakConfig?.autoLunchEntitled && breakConfig?.autoBreakLunchDeductible) {
+    // No lunch taken, no auto-lunch applied, but the shift/dept has a deductible
+    // auto-lunch. Covers punches that never went through autoBreakService (punch
+    // requests, imports).
+    // BB-174: same rule as autoBreakService, so a punch it skipped on purpose isn't
+    // charged anyway: the punch must last "lunch after X hours" + the lunch, and no
+    // lunch was already taken on an earlier punch that day (Navarette, Gemma
+    // 2026-12-12 6–8 PM lost 1h on the "Whole Day 1" lunch the morning punch had).
+    const afterMins  = (breakConfig.autoBreakLunchAfterHours ?? 4) * 60;
+    const lunchLen   = breakConfig.autoBreakLunchMinutes ?? 60;
+    const punchMins  = (timeOut.getTime() - timeIn.getTime()) / 60000;
+    const longEnough = punchMins >= afterMins + lunchLen;
+    const earlierLunch = longEnough && await hadLunchEarlierThatDay(log, localDateStr, tz);
+    lunchDeductionMins = longEnough && !earlierLunch
+      ? (breakConfig.autoBreakLunchMinutes ?? minimumLunchMins)
       : 0;
+  } else {
+    // No lunch taken, no auto-lunch applied, no deductible lunch configured.
+    // Never blindly deduct minimumLunchMins — toggle must be explicitly on.
+    lunchDeductionMins = 0;
   }
 
   const totalBreakMins = Math.round(coffeeBreakMins + lunchDeductionMins);

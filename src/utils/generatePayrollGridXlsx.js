@@ -68,7 +68,7 @@ function generatePayrollGridXlsx(grid) {
   const { ws, startRow } = XL.addCustomSheet(book, {
     name: "Payroll Grid",
     title: "Payroll Grid",
-    subtitle: `${filters.rangeLabel} · ${plural(employees.length, "employee")} · ${basisLabel} · ${filters.punchLabel}`,
+    subtitle: [filters.rangeLabel, plural(employees.length, "employee"), basisLabel, filters.punchLabel].filter(Boolean).join(" · "), // BB-174: no punch-type label when Driver/Aide is off
     lastCol: Math.min(lastCol, LEAD + 12), // keep the title block on the first screen
     freezeRows: 2,
     freezeColumns: LEAD,

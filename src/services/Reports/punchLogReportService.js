@@ -35,11 +35,11 @@ const { HUMAN_ONLY } = require("@utils/systemAgent");
 const { BNC_COMPANY_IDS } = require("@config/companyTypes");
 const { getFixedHoursForCutoff, getOffDayTimeLogIds } = require("@services/Cutoff/fixedHoursService");
 const { resolveRequester } = require("@services/Reports/reportRequester");
+const { parseColumns, wants } = require("@services/Reports/punchLogColumns");
 
 const DEFAULT_TZ = "America/Los_Angeles";
 const MAX_RANGE_DAYS = 400;
 const PUNCH_TYPES = ["REGULAR", "TRAINING", "DRIVER_AIDE", "DRIVER_AIDE_AM", "DRIVER_AIDE_PM"];
-const DA_TYPES = new Set(["DRIVER_AIDE", "DRIVER_AIDE_AM", "DRIVER_AIDE_PM"]);
 const PUNCH_LABEL = {
   REGULAR: "Regular",
   TRAINING: "Training",
@@ -318,6 +318,13 @@ async function buildPunchLogReport(actor, query = {}) {
   if (f.scope === "team" && !["admin", "superadmin", "supervisor"].includes(actor.role))
     throw new ReportError(403, "Only admins and supervisors can report on other employees' punches.");
   if (f.punchType && !PUNCH_TYPES.includes(f.punchType)) throw new ReportError(400, `punchType must be one of: all, ${PUNCH_TYPES.join(", ")}`);
+  // BB-174 part 2: `columns=a,b` picks the Punches table's columns (null = all, as before).
+  let columns = null;
+  try {
+    columns = parseColumns(query.columns, String(query.format || "pdf").toLowerCase(), f.scope === "team");
+  } catch (e) {
+    throw new ReportError(e.status || 400, e.message);
+  }
   if (f.from && !isYmd(f.from)) throw new ReportError(400, "from must be YYYY-MM-DD");
   if (f.to && !isYmd(f.to)) throw new ReportError(400, "to must be YYYY-MM-DD");
   if (!f.cutoffPeriodIds.length) {
@@ -329,7 +336,7 @@ async function buildPunchLogReport(actor, query = {}) {
   const [company, me] = await Promise.all([
     prisma.company.findUnique({
       where: { id: actor.companyId },
-      select: { name: true, timeZone: true, otBasis: true, dailyOtThresholdHours: true, weeklyOtThresholdHours: true, cutoffOtThresholdHours: true, defaultShiftHours: true },
+      select: { name: true, timeZone: true, otBasis: true, dailyOtThresholdHours: true, weeklyOtThresholdHours: true, cutoffOtThresholdHours: true, defaultShiftHours: true, driverAideEnabled: true },
     }),
     prisma.user.findUnique({ where: { id: actor.id }, select: { email: true, isSystemAgent: true, departmentId: true, profile: { select: { firstName: true, lastName: true } } } }),
   ]);
@@ -477,7 +484,13 @@ async function buildPunchLogReport(actor, query = {}) {
     });
   }
   byEmployee.sort((a, b) => a.listName.localeCompare(b.listName));
-  const hasDriverAide = rows.some((r) => DA_TYPES.has(r.punchType) || r.am != null || r.pm != null);
+  // BB-174: the D/A AM / Regular / D/A PM columns follow the company's Driver/Aide setting
+  // (BB-162), not the punches: old Driver/Aide punches in a company with it off keep their
+  // label in Punch type, but don't add the split columns.
+  const hasDriverAide = company.driverAideEnabled === true;
+  // BB-174: with Driver/Aide off every punch is Regular, so the Punch type column only
+  // appears when the report holds Training punches (Training isn't part of that setting).
+  const hasPunchType = hasDriverAide || rows.some((r) => r.punchType === "TRAINING");
   const fmt = (ymd) => moment(ymd, "YYYY-MM-DD").format("MM-DD-YYYY");
   const rangeFrom = periods.length ? periods.map((p) => p.start).sort()[0] : f.from;
   const rangeTo = periods.length ? periods.map((p) => p.end).sort().slice(-1)[0] : f.to;
@@ -487,6 +500,7 @@ async function buildPunchLogReport(actor, query = {}) {
       name: company.name,
       timeZone: tz,
       isBnC,
+      driverAideEnabled: company.driverAideEnabled === true, // BB-174
       otBasis: company.otBasis || "daily",
       // The company's OT Configuration threshold for its basis (hours per day / week / cutoff).
       otThreshold: Number(
@@ -502,7 +516,7 @@ async function buildPunchLogReport(actor, query = {}) {
       rangeFrom,
       rangeTo,
       rangeLabel: `${fmt(rangeFrom)} – ${fmt(rangeTo)}`,
-      punchLabel: f.punchType ? PUNCH_LABEL[f.punchType] : "All punch types",
+      punchLabel: f.punchType ? PUNCH_LABEL[f.punchType] : hasPunchType ? "All punch types" : null, // BB-174
       statusLabel: f.status === "active" ? "Active only" : f.status === "completed" ? "Completed only" : "All punches",
     },
     periods,
@@ -516,6 +530,8 @@ async function buildPunchLogReport(actor, query = {}) {
     cutoffOt, // cutoff-basis OT per employee per cutoff ([] otherwise)
     cutoffBasis,
     hasDriverAide,
+    hasPunchType, // BB-174
+    columns, // BB-174 part 2: Set of chosen column keys, or null = every column
     summary: {
       employees: byEmployee.length,
       days: rows.length ? new Set(rows.map((r) => `${r.userId}|${r.date}`)).size : 0,
@@ -536,31 +552,59 @@ async function buildPunchLogReport(actor, query = {}) {
 // ── Details CSV ─────────────────────────────────────────────────────────────
 const BASIS_LABEL = { reviewed: "Reviewed (locked cutoff)", decided: "Decided (approved, cutoff still open)", live: "Live (not yet reviewed)" };
 
-const csvHeaders = (report) => {
-  const z = report.company.timeZone;
-  return [
-    "Last name", "First name", "Employee ID", "Email", "Department", `Date (${z})`, `Clock in (${z})`, `Clock out (${z})`,
-    "Clock times adjusted in review", "Status", "Punch type", "Scheduled", "Worked hours", "Gross hours",
-    "Driver/Aide AM", "Regular", "Driver/Aide PM", "Scheduled hours", "OT hours", "OT status", "Late hours", "Undertime hours",
-    "Coffee minutes", "Lunch minutes", `Lunch start (${z})`, `Lunch end (${z})`, "Cutoff status", "Data basis",
-    "Location required", "Check-in location", "Check-out location", "Device in", "Device out",
-  ];
-};
-
-function punchLogsCsvRows(report) {
+// BB-174 part 2: keyed columns so `columns=` can pick them (keys: services/Reports/punchLogColumns.js).
+function csvColumns(report) {
   const z = report.company.timeZone;
   const stamp = (d) => (d ? moment(d).tz(z).format("YYYY-MM-DD HH:mm") : null);
   const clock = (d) => (d ? moment(d).tz(z).format("HH:mm") : null);
+  const want = (k) => wants(report.columns, k);
   // Cutoff-basis OT is per cutoff, not per row — left blank here (see the Excel/PDF "Overtime by cutoff").
-  return report.rows.map((r) => [
-    r.lastName || (!r.firstName ? r.employeeName : null), r.firstName, r.employeeId, r.email, r.department, r.date,
-    stamp(r.clockIn), stamp(r.clockOut), r.clockAdjusted ? "Yes" : "No", r.active ? "Active" : "Completed",
-    r.punchLabel, r.isScheduled ? "Scheduled" : "Unscheduled", r.worked, r.gross,
-    r.am, r.regular, r.pm, r.scheduled, r.otHours, r.otStatus === "—" ? null : r.otStatus, r.late, r.undertime,
-    r.coffeeMinutes, r.lunchMinutes, r.lunchAuto ? "Auto-deducted" : clock(r.lunchStart), r.lunchAuto ? "Auto-deducted" : clock(r.lunchEnd),
-    r.cutoffStatus, BASIS_LABEL[r.basis], r.locationRequired ? "Required" : "None",
-    r.locationIn, r.locationOut, r.deviceIn, r.deviceOut,
-  ]);
+  return [
+    { key: "lastName", header: "Last name", value: (r) => r.lastName || (!r.firstName ? r.employeeName : null) },
+    { key: "firstName", header: "First name", value: (r) => r.firstName },
+    { key: "employeeId", header: "Employee ID", value: (r) => r.employeeId },
+    { key: "email", header: "Email", value: (r) => r.email },
+    { key: "department", header: "Department", value: (r) => r.department },
+    { key: "date", header: `Date (${z})`, value: (r) => r.date },
+    { key: "timeIn", header: `Clock in (${z})`, value: (r) => stamp(r.clockIn) },
+    { key: "timeOut", header: `Clock out (${z})`, value: (r) => stamp(r.clockOut) },
+    { key: "adjusted", header: "Clock times adjusted in review", value: (r) => (r.clockAdjusted ? "Yes" : "No") },
+    { key: "status", header: "Status", value: (r) => (r.active ? "Active" : "Completed") },
+    ...(report.hasPunchType ? [{ key: "punchType", header: "Punch type", value: (r) => r.punchLabel }] : []), // BB-174
+    { key: "scheduledFlag", header: "Scheduled", value: (r) => (r.isScheduled ? "Scheduled" : "Unscheduled") },
+    { key: "worked", header: "Worked hours", value: (r) => r.worked },
+    { key: "gross", header: "Gross hours", value: (r) => r.gross },
+    ...(report.hasDriverAide // BB-174
+      ? [
+          { key: "am", header: "Driver/Aide AM", value: (r) => r.am },
+          { key: "regular", header: "Regular", value: (r) => r.regular },
+          { key: "pm", header: "Driver/Aide PM", value: (r) => r.pm },
+        ]
+      : []),
+    { key: "scheduledHours", header: "Scheduled hours", value: (r) => r.scheduled },
+    { key: "otHours", header: "OT hours", value: (r) => r.otHours },
+    { key: "otStatus", header: "OT status", value: (r) => (r.otStatus === "—" ? null : r.otStatus) },
+    { key: "late", header: "Late hours", value: (r) => r.late },
+    { key: "undertime", header: "Undertime hours", value: (r) => r.undertime },
+    { key: "coffee", header: "Coffee minutes", value: (r) => r.coffeeMinutes },
+    { key: "lunch", header: "Lunch minutes", value: (r) => r.lunchMinutes },
+    { key: "lunchStart", header: `Lunch start (${z})`, value: (r) => (r.lunchAuto ? "Auto-deducted" : clock(r.lunchStart)) },
+    { key: "lunchEnd", header: `Lunch end (${z})`, value: (r) => (r.lunchAuto ? "Auto-deducted" : clock(r.lunchEnd)) },
+    { key: "cutoffStatus", header: "Cutoff status", value: (r) => r.cutoffStatus },
+    { key: "basis", header: "Data basis", value: (r) => BASIS_LABEL[r.basis] },
+    { key: "locationRequired", header: "Location required", value: (r) => (r.locationRequired ? "Required" : "None") },
+    { key: "locationIn", header: "Check-in location", value: (r) => r.locationIn },
+    { key: "locationOut", header: "Check-out location", value: (r) => r.locationOut },
+    { key: "deviceIn", header: "Device in", value: (r) => r.deviceIn },
+    { key: "deviceOut", header: "Device out", value: (r) => r.deviceOut },
+  ].filter((c) => want(c.key));
+}
+
+const csvHeaders = (report) => csvColumns(report).map((c) => c.header);
+
+function punchLogsCsvRows(report) {
+  const cols = csvColumns(report);
+  return report.rows.map((r) => cols.map((c) => c.value(r)));
 }
 
 const reportFileName = (report, ext, kind = "PunchLogs") =>

@@ -20,6 +20,8 @@ const { generatePunchLogsReportXlsx } = require("@utils/generatePunchLogsReportX
 const { buildPayrollGrid } = require("@services/Reports/punchLogPayrollGrid");
 const { generatePayrollGridXlsx } = require("@utils/generatePayrollGridXlsx");
 const { toCsv } = require("@utils/csv");
+const { prisma } = require("@config/connection");
+const { availableColumns, cutoffBasisFor, FORMATS } = require("@services/Reports/punchLogColumns");
 
 const READY = ["pdf", "xlsx", "csv", "payroll", "payroll-csv"];
 const CONTENT_TYPE = {
@@ -65,4 +67,31 @@ const getPunchLogReport = async (req, res) => {
   }
 };
 
-module.exports = { getPunchLogReport };
+// BB-174 part 2: GET /api/reports/punch-logs/columns?format=xlsx|pdf|csv&scope=mine|team
+// The Punches-table columns this company can pick, in file order. Send the chosen keys
+// back as `columns=a,b` on the report. Locked columns are always included.
+const getPunchLogReportColumns = async (req, res) => {
+  try {
+    const format = String(req.query.format || "xlsx").toLowerCase();
+    if (!FORMATS.includes(format)) return res.status(400).json({ message: `format must be ${FORMATS.join(", ")}.` });
+    const team = req.query.scope === "team";
+    if (team && !["admin", "superadmin", "supervisor"].includes(req.user.role))
+      return res.status(403).json({ message: "Only admins and supervisors can report on other employees' punches." });
+    const company = await prisma.company.findUnique({
+      where: { id: req.user.companyId },
+      select: { driverAideEnabled: true, otBasis: true },
+    });
+    if (!company) return res.status(404).json({ message: "Company not found." });
+    const columns = availableColumns(format, {
+      team,
+      driverAideEnabled: company.driverAideEnabled === true,
+      cutoffBasis: cutoffBasisFor(req.user.companyId, company),
+    });
+    return res.status(200).json({ format, scope: team ? "team" : "mine", columns });
+  } catch (err) {
+    console.error("getPunchLogReportColumns error:", err);
+    return res.status(500).json({ message: "Failed to load the report columns." });
+  }
+};
+
+module.exports = { getPunchLogReport, getPunchLogReportColumns };
