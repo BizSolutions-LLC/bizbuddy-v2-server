@@ -21,6 +21,7 @@
 
 const moment = require("moment-timezone");
 const XL = require("@utils/xlsx/reportWorkbook");
+const { wants } = require("@services/Reports/punchLogColumns");
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 const BASIS_LABEL = { final: "Final — reviewed, paid hours", preliminary: "Preliminary — live punches", partial: "Partly final — some cutoffs reviewed" };
@@ -32,7 +33,7 @@ const hoursLabel = (v) => `${Number(v).toFixed(2).replace(/\.00$/, "")}h`;
  * @returns {Promise<Buffer>}
  */
 function generatePunchLogsReportXlsx(report) {
-  const { company, requester, scope, filters, periods, basis, summary: s, rows, byEmployee, fixedHours, hasDriverAide, cutoffOt, cutoffBasis } = report;
+  const { company, requester, scope, filters, periods, basis, summary: s, rows, byEmployee, fixedHours, hasDriverAide, hasPunchType, cutoffOt, cutoffBasis } = report;
   const tz = company.timeZone;
   const team = scope.team;
   const clock = (d) => (d ? moment(d).tz(tz).format("h:mm A") : null);
@@ -48,7 +49,7 @@ function generatePunchLogsReportXlsx(report) {
     timeZone: tz,
   });
 
-  const filterBits = [filters.punchLabel, filters.statusLabel];
+  const filterBits = [filters.punchLabel, filters.statusLabel].filter(Boolean); // BB-174
   if (team && filters.departmentId) filterBits.push(rows[0]?.department || "one department");
   if (team && filters.employeeIds.length) filterBits.push(`${plural(filters.employeeIds.length, "employee")} chosen`);
   const subtitle = `${filters.rangeLabel} · ${subject} · ${BASIS_LABEL[basis].split(" — ")[0]} · ${filterBits.join(" · ")}`;
@@ -61,49 +62,49 @@ function generatePunchLogsReportXlsx(report) {
     columns: [
       ...(team
         ? [
-            { header: "Last name", value: (r) => r.lastName || (!r.firstName ? r.employeeName : null), width: 15 },
-            { header: "First name", value: (r) => r.firstName, width: 14 },
-            { header: "Employee ID", value: (r) => r.employeeId, width: 11 },
-            { header: "Department", value: (r) => r.department, width: 16 },
+            { key: "lastName", header: "Last name", value: (r) => r.lastName || (!r.firstName ? r.employeeName : null), width: 15 },
+            { key: "firstName", header: "First name", value: (r) => r.firstName, width: 14 },
+            { key: "employeeId", header: "Employee ID", value: (r) => r.employeeId, width: 11 },
+            { key: "department", header: "Department", value: (r) => r.department, width: 16 },
           ]
         : []),
-      { header: "Date", value: (r) => r.date, type: "date" },
-      { header: "Time in", value: (r) => stamp(r.clockIn), type: "datetime" },
-      { header: "Time out", value: (r) => stamp(r.clockOut), type: "datetime" },
-      { header: "Adjusted in review", value: (r) => (r.clockAdjusted ? "Yes" : null), width: 10 },
-      { header: "Status", value: (r) => (r.active ? "Active" : "Completed"), width: 10 },
-      { header: "Punch type", value: (r) => r.punchLabel, width: 13 },
-      { header: "Scheduled", value: (r) => (r.isScheduled ? "Scheduled" : "Unscheduled"), width: 11 },
-      { header: "Worked hours", value: (r) => r.worked, type: "hours" },
-      { header: "Gross hours", value: (r) => r.gross, type: "hours" },
+      { key: "date", header: "Date", value: (r) => r.date, type: "date" },
+      { key: "timeIn", header: "Time in", value: (r) => stamp(r.clockIn), type: "datetime" },
+      { key: "timeOut", header: "Time out", value: (r) => stamp(r.clockOut), type: "datetime" },
+      { key: "adjusted", header: "Adjusted in review", value: (r) => (r.clockAdjusted ? "Yes" : null), width: 10 },
+      { key: "status", header: "Status", value: (r) => (r.active ? "Active" : "Completed"), width: 10 },
+      ...(hasPunchType ? [{ key: "punchType", header: "Punch type", value: (r) => r.punchLabel, width: 13 }] : []), // BB-174
+      { key: "scheduledFlag", header: "Scheduled", value: (r) => (r.isScheduled ? "Scheduled" : "Unscheduled"), width: 11 },
+      { key: "worked", header: "Worked hours", value: (r) => r.worked, type: "hours" },
+      { key: "gross", header: "Gross hours", value: (r) => r.gross, type: "hours" },
       ...(hasDriverAide
         ? [
-            { header: "Driver/Aide AM", value: (r) => r.am, type: "hours" },
-            { header: "Regular", value: (r) => r.regular, type: "hours", width: 9 },
-            { header: "Driver/Aide PM", value: (r) => r.pm, type: "hours" },
+            { key: "am", header: "Driver/Aide AM", value: (r) => r.am, type: "hours" },
+            { key: "regular", header: "Regular", value: (r) => r.regular, type: "hours", width: 9 },
+            { key: "pm", header: "Driver/Aide PM", value: (r) => r.pm, type: "hours" },
           ]
         : []),
-      { header: "Scheduled hours", value: (r) => r.scheduled, type: "hours" },
+      { key: "scheduledHours", header: "Scheduled hours", value: (r) => r.scheduled, type: "hours" },
       ...(cutoffBasis
         ? []
         : [
-            { header: "OT hours", value: (r) => r.otHours, type: "hours", width: 9 },
-            { header: "OT status", value: (r) => (r.otStatus && r.otStatus !== "—" ? r.otStatus : null), width: 12 },
+            { key: "otHours", header: "OT hours", value: (r) => r.otHours, type: "hours", width: 9 },
+            { key: "otStatus", header: "OT status", value: (r) => (r.otStatus && r.otStatus !== "—" ? r.otStatus : null), width: 12 },
           ]),
-      { header: "Late hours", value: (r) => r.late, type: "hours", width: 9 },
-      { header: "Undertime hours", value: (r) => r.undertime, type: "hours" },
-      { header: "Coffee (min)", value: (r) => r.coffeeMinutes, type: "int", width: 9 },
-      { header: "Lunch (min)", value: (r) => r.lunchMinutes, type: "int", width: 9 },
-      { header: "Lunch start", value: (r) => (r.lunchAuto ? "Auto-deducted" : clock(r.lunchStart)), width: 12 },
-      { header: "Lunch end", value: (r) => (r.lunchAuto ? "Auto-deducted" : clock(r.lunchEnd)), width: 12 },
-      { header: "Cutoff status", value: (r) => r.cutoffStatus, width: 14 },
-      { header: "Data", value: (r) => ROW_BASIS[r.basis], width: 10 },
-      { header: "Location required", value: (r) => (r.locationRequired ? "Required" : "None"), width: 10 },
-      { header: "Check-in location", value: (r) => r.locationIn, width: 21 },
-      { header: "Check-out location", value: (r) => r.locationOut, width: 21 },
-      { header: "Device in", value: (r) => r.deviceIn, width: 18 },
-      { header: "Device out", value: (r) => r.deviceOut, width: 18 },
-    ],
+      { key: "late", header: "Late hours", value: (r) => r.late, type: "hours", width: 9 },
+      { key: "undertime", header: "Undertime hours", value: (r) => r.undertime, type: "hours" },
+      { key: "coffee", header: "Coffee (min)", value: (r) => r.coffeeMinutes, type: "int", width: 9 },
+      { key: "lunch", header: "Lunch (min)", value: (r) => r.lunchMinutes, type: "int", width: 9 },
+      { key: "lunchStart", header: "Lunch start", value: (r) => (r.lunchAuto ? "Auto-deducted" : clock(r.lunchStart)), width: 12 },
+      { key: "lunchEnd", header: "Lunch end", value: (r) => (r.lunchAuto ? "Auto-deducted" : clock(r.lunchEnd)), width: 12 },
+      { key: "cutoffStatus", header: "Cutoff status", value: (r) => r.cutoffStatus, width: 14 },
+      { key: "basis", header: "Data", value: (r) => ROW_BASIS[r.basis], width: 10 },
+      { key: "locationRequired", header: "Location required", value: (r) => (r.locationRequired ? "Required" : "None"), width: 10 },
+      { key: "locationIn", header: "Check-in location", value: (r) => r.locationIn, width: 21 },
+      { key: "locationOut", header: "Check-out location", value: (r) => r.locationOut, width: 21 },
+      { key: "deviceIn", header: "Device in", value: (r) => r.deviceIn, width: 18 },
+      { key: "deviceOut", header: "Device out", value: (r) => r.deviceOut, width: 18 },
+    ].filter((c) => wants(report.columns, c.key)), // BB-174 part 2: chosen columns only
     rows,
     notes: [
       `Dates and times are in ${tz} (the company's time zone). "Adjusted in review" means the reviewed clock time differs from the punch; the reviewed time is shown.`,
@@ -115,7 +116,10 @@ function generatePunchLogsReportXlsx(report) {
         : company.isBnC
           ? "OT hours come from the cutoff's daily OT blocks (Approved, Pending or Excluded)."
           : `OT hours are approved OT requests (OT Configuration: over ${hoursLabel(company.otThreshold)} a ${company.otBasis === "weekly" ? "week" : "day"}); "Not requested" means extra time was recorded with no OT request.`,
-      "Lunch start and end are clock times; \"Auto-deducted\" means the lunch was deducted without a punch. Locations are latitude, longitude.",
+      // BB-174 part 2: only when those columns are in the file.
+      ...(["lunchStart", "lunchEnd", "locationIn", "locationOut"].some((k) => wants(report.columns, k))
+        ? ["Lunch start and end are clock times; \"Auto-deducted\" means the lunch was deducted without a punch. Locations are latitude, longitude."]
+        : []),
       "This report contains time tracking data and should be handled with care. The requester is recorded above for audit purposes; unauthorized use or distribution may violate company policy.",
     ],
   });

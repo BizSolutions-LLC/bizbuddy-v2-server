@@ -12,6 +12,7 @@
 
 const moment = require("moment-timezone");
 const L = require("@utils/pdf/reportLayout");
+const { wants } = require("@services/Reports/punchLogColumns");
 
 const { THEME, PILL, mm } = L;
 
@@ -50,7 +51,7 @@ const hrs = (v, { zeroDash = false } = {}) => {
  */
 function generatePunchLogsReportPDF(report) {
   try {
-    const { company, requester, scope, filters, periods, basis, summary: s, rows, byEmployee, fixedHours, hasDriverAide, cutoffOt, cutoffBasis } = report;
+    const { company, requester, scope, filters, periods, basis, summary: s, rows, byEmployee, fixedHours, hasDriverAide, hasPunchType, cutoffOt, cutoffBasis } = report;
     const tz = company.timeZone;
     const team = scope.team;
     const generatedLabel = report.generatedAt.format("MMM D, YYYY, h:mm A z");
@@ -78,7 +79,7 @@ function generatePunchLogsReportPDF(report) {
           ? { value: "Partly reviewed", sub: `${reviewedCount} of ${periods.length} cutoffs locked` }
           : { value: "Live punches", sub: "May change in cutoff review" };
 
-    const filterBits = [filters.punchLabel, filters.statusLabel];
+    const filterBits = [filters.punchLabel, filters.statusLabel].filter(Boolean); // BB-174: no punch-type label when the column is hidden
     if (team && filters.departmentId) filterBits.push(rows[0]?.department || "one department");
     if (team && filters.employeeIds.length) filterBits.push(plural(filters.employeeIds.length, "employee") + " chosen");
 
@@ -168,11 +169,12 @@ function generatePunchLogsReportPDF(report) {
         const nextDay = m.format("YYYY-MM-DD") > r.date ? " (+1)" : "";
         return `${m.format("h:mm A")}${nextDay}${r.clockAdjusted ? "*" : ""}`;
       };
-      const cols = [
-        ...(team ? [{ label: "Employee", width: null, cell: (r) => ({ text: r.listName || r.employeeName }) }] : []),
-        { label: "Date", width: 52, cell: (r) => ({ text: fmtDate(r.date) }) },
-        { label: "In", width: 48, cell: (r) => ({ text: clock(r.clockIn, r) || "—", color: r.clockIn ? THEME.ink : THEME.faint }) },
+      const allCols = [
+        ...(team ? [{ key: "employee", label: "Employee", width: null, cell: (r) => ({ text: r.listName || r.employeeName }) }] : []),
+        { key: "date", label: "Date", width: 52, cell: (r) => ({ text: fmtDate(r.date) }) },
+        { key: "timeIn", label: "In", width: 48, cell: (r) => ({ text: clock(r.clockIn, r) || "—", color: r.clockIn ? THEME.ink : THEME.faint }) },
         {
+          key: "timeOut",
           label: "Out",
           width: 56,
           cell: (r) => {
@@ -181,22 +183,25 @@ function generatePunchLogsReportPDF(report) {
             return r.active ? { text: "Clocked in", color: PILL.info.fg } : dash;
           },
         },
-        { label: "Punch type", width: team ? 58 : null, cell: (r) => ({ text: r.punchLabel, color: r.punchType === "REGULAR" ? THEME.muted : THEME.ink }) },
-        { label: "Worked", width: 42, align: "right", cell: (r) => hrs(r.worked) },
+        ...(hasPunchType
+          ? [{ key: "punchType", label: "Punch type", width: team ? 58 : null, cell: (r) => ({ text: r.punchLabel, color: r.punchType === "REGULAR" ? THEME.muted : THEME.ink }) }]
+          : []),
+        { key: "worked", label: "Worked", width: 42, align: "right", cell: (r) => hrs(r.worked) },
         ...(hasDriverAide
           ? [
-              { label: "D/A AM", width: 34, align: "right", cell: (r) => hrs(r.am, { zeroDash: r.am == null }) },
-              { label: "Regular", width: 44, align: "right", cell: (r) => hrs(r.regular, { zeroDash: r.regular == null }) },
-              { label: "D/A PM", width: 34, align: "right", cell: (r) => hrs(r.pm, { zeroDash: r.pm == null }) },
+              { key: "am", label: "D/A AM", width: 34, align: "right", cell: (r) => hrs(r.am, { zeroDash: r.am == null }) },
+              { key: "regular", label: "Regular", width: 44, align: "right", cell: (r) => hrs(r.regular, { zeroDash: r.regular == null }) },
+              { key: "pm", label: "D/A PM", width: 34, align: "right", cell: (r) => hrs(r.pm, { zeroDash: r.pm == null }) },
             ]
           : []),
-        { label: "Scheduled", width: 52, align: "right", cell: (r) => hrs(r.scheduled, { zeroDash: true }) },
+        { key: "scheduledHours", label: "Scheduled", width: 52, align: "right", cell: (r) => hrs(r.scheduled, { zeroDash: true }) },
         // Cutoff-basis OT isn't per day — it's listed under "Overtime by cutoff" instead.
         ...(cutoffBasis
           ? []
           : [
-              { label: "OT", width: 30, align: "right", cell: (r) => hrs(r.otHours, { zeroDash: true }) },
+              { key: "otHours", label: "OT", width: 30, align: "right", cell: (r) => hrs(r.otHours, { zeroDash: true }) },
               {
+                key: "otStatus",
                 label: "OT status",
                 width: 60,
                 cell: (r) => {
@@ -206,14 +211,20 @@ function generatePunchLogsReportPDF(report) {
                 },
               },
             ]),
-        { label: "Late", width: 32, align: "right", cell: (r) => hrs(r.late, { zeroDash: true }) },
-        { label: "Undertime", width: 52, align: "right", cell: (r) => hrs(r.undertime, { zeroDash: true }) },
+        { key: "late", label: "Late", width: 32, align: "right", cell: (r) => hrs(r.late, { zeroDash: true }) },
+        { key: "undertime", label: "Undertime", width: 52, align: "right", cell: (r) => hrs(r.undertime, { zeroDash: true }) },
         {
+          key: "cutoffStatus",
           label: "Cutoff status",
           width: 62,
           cell: (r) => (CUTOFF_PILL[r.cutoffStatus] ? { pill: CUTOFF_PILL[r.cutoffStatus] } : { text: "No cutoff", color: THEME.faint }),
         },
       ];
+      // BB-174 part 2: only the chosen columns. One column must take the spare width
+      // (Employee on the team report, Punch type on the employee's own); if neither is
+      // in, Date takes it.
+      const cols = allCols.filter((c) => wants(report.columns, c.key));
+      if (!cols.some((c) => !c.width)) cols.find((c) => c.key === "date").width = null;
 
       // The employee's own report gets a total row; the team report has the By employee table.
       const list = team
@@ -287,7 +298,7 @@ function generatePunchLogsReportPDF(report) {
     if (basis !== "final")
       notes.push("Live punches show hours as recorded. They can still change when the cutoff is reviewed.");
     notes.push(otNote(company, cutoffBasis && !periods.length));
-    if (hasDriverAide) notes.push("Driver/Aide days are split into AM, Regular and PM segments; Worked is their sum.");
+    if (hasDriverAide && ["am", "regular", "pm"].some((k) => wants(report.columns, k))) notes.push("Driver/Aide days are split into AM, Regular and PM segments; Worked is their sum.");
     notes.push("The Details CSV adds employee details and coffee and lunch minutes.");
     L.endNote(w, notes);
 
